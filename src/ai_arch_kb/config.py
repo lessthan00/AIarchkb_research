@@ -7,6 +7,23 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def load_dotenv_file(env_path: Path | None = None) -> bool:
+    """Load key=value pairs from .env into os.environ without overwriting existing vars."""
+    target = env_path or (Path.cwd() / ".env")
+    if not target.exists() or not target.is_file():
+        return False
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+    return True
+
+
 @dataclass(frozen=True)
 class ModelTierConfig:
     tier1_model: str = "deepseek-chat"
@@ -68,6 +85,7 @@ class SystemConfig:
 
     @classmethod
     def from_env(cls) -> SystemConfig:
+        load_dotenv_file()
         default_base = Path.home() / ".local" / "share" / "ai-arch-kb"
         runtime_root = Path(os.environ.get("AI_ARCH_KB_ROOT", str(default_base / "runtime")))
         ext_root = Path(
