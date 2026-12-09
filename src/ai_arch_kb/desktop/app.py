@@ -378,6 +378,39 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             ui.button("刷新论文列表", on_click=lambda: render_paper_cards()).props(
                                 "dense flat"
                             )
+                    with ui.row().classes("w-full items-center gap-3 mt-2"):
+                        paper_search_in = ui.input(
+                            "搜索已导入论文（支持 ID / 标题 / 作者 / 中文简介 / 首段）"
+                        ).classes("flex-1")
+                        paper_status_filter = ui.select(
+                            options={
+                                "all": "全部格式状态",
+                                "ok": "格式没问题",
+                                "needs_review": "需要人工审查",
+                            },
+                            value="all",
+                            label="格式状态",
+                        ).classes("w-40")
+                        paper_intro_filter = ui.select(
+                            options={
+                                "all": "全部简介状态",
+                                "translated": "已有中文简介",
+                                "untranslated": "待翻译简介",
+                            },
+                            value="all",
+                            label="中文简介",
+                        ).classes("w-40")
+                        paper_sort_in = ui.select(
+                            options={
+                                "id_desc": "ID 倒序（最新）",
+                                "id_asc": "ID 正序",
+                                "warnings_desc": "预警数降序",
+                                "title": "标题字母序",
+                            },
+                            value="id_desc",
+                            label="排序方式",
+                        ).classes("w-40")
+                        paper_count_label = ui.label("").classes("text-xs text-slate-400")
                     paper_cards_box = ui.column().classes("w-full gap-3 mt-2")
 
                 with ui.card().classes("w-full mt-4"):
@@ -407,12 +440,26 @@ def build_desktop_ui(controller: DesktopController) -> None:
 
                     def render_paper_cards() -> None:
                         paper_cards_box.clear()
-                        cards = controller.list_paper_cards()
+                        total_count = len(controller.list_papers())
+                        q_text = str(paper_search_in.value or "")
+                        status_val = str(paper_status_filter.value or "all")
+                        intro_val = str(paper_intro_filter.value or "all")
+                        sort_val = str(paper_sort_in.value or "id_desc")
+                        cards = controller.list_paper_cards(
+                            query=q_text,
+                            review_filter=status_val,
+                            intro_filter=intro_val,
+                            sort_by=sort_val,
+                        )
+                        paper_count_label.text = f"显示 {len(cards)} / 共 {total_count} 篇"
                         with paper_cards_box:
                             if not cards:
-                                ui.label("尚未导入论文，请在上方拉取或批量导入。").classes(
-                                    "text-slate-400 text-sm"
+                                empty_msg = (
+                                    "尚未导入论文，请在上方拉取或批量导入。"
+                                    if total_count == 0
+                                    else "未找到匹配的已导入论文，请调整搜索词或状态筛选。"
                                 )
+                                ui.label(empty_msg).classes("text-slate-400 text-sm")
                                 return
                             for card in cards:
                                 pid = str(card["paper_id"])
@@ -576,6 +623,11 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                 )
 
                     paper_select.on_value_change(on_paper_change)
+
+                    paper_search_in.on_value_change(lambda _e: render_paper_cards())
+                    paper_status_filter.on_value_change(lambda _e: render_paper_cards())
+                    paper_intro_filter.on_value_change(lambda _e: render_paper_cards())
+                    paper_sort_in.on_value_change(lambda _e: render_paper_cards())
 
                     def refresh_paper_selector() -> None:
                         paper_select.options = controller.list_papers()

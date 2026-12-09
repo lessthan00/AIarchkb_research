@@ -199,3 +199,12 @@ def test_paper_first_paragraph_extraction_translation_and_rich_desktop_card(
     assert card["warning_count"] >= 2
     assert "93.3%" in card["zh_intro"]
     assert isinstance(PaperSummaryCache(temp_runtime / "staging" / "paper_summaries.json"), object)
+
+    # Search & format/intro filters on imported paper cards
+    assert len(ctrl.list_paper_cards(query="2502.00001")) == 1
+    assert len(ctrl.list_paper_cards(query="多头潜在注意力")) == 1
+    assert len(ctrl.list_paper_cards(query="nonexistent-xyz")) == 0
+    assert len(ctrl.list_paper_cards(review_filter="needs_review")) == 1
+    assert len(ctrl.list_paper_cards(review_filter="ok")) == 0
+    assert len(ctrl.list_paper_cards(intro_filter="translated")) == 1
+    assert len(ctrl.list_paper_cards(intro_filter="untranslated")) == 0

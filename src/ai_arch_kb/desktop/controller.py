@@ -211,13 +211,53 @@ class DesktopController:
             "zh_intro": zh_intro,
         }
 
-    def list_paper_cards(self) -> list[dict[str, Any]]:
+    def list_paper_cards(
+        self,
+        query: str = "",
+        review_filter: str = "all",
+        intro_filter: str = "all",
+        sort_by: str = "id_desc",
+    ) -> list[dict[str, Any]]:
+        needle = query.strip().lower()
+        rev_mode = review_filter.strip().lower()
+        intro_mode = intro_filter.strip().lower()
         cards: list[dict[str, Any]] = []
         for pid in self.list_papers():
             try:
-                cards.append(self.get_paper_card(pid))
+                card = self.get_paper_card(pid)
             except FileNotFoundError:
                 continue
+            if rev_mode == "ok" and card["needs_review"]:
+                continue
+            if rev_mode == "needs_review" and not card["needs_review"]:
+                continue
+            if intro_mode == "translated" and not card["zh_intro"]:
+                continue
+            if intro_mode == "untranslated" and card["zh_intro"]:
+                continue
+            if needle:
+                haystack = " ".join(
+                    [
+                        str(card["paper_id"]),
+                        str(card["title"]),
+                        " ".join(str(a) for a in card["authors"]),
+                        str(card["zh_intro"]),
+                        str(card["first_paragraph"]),
+                        " ".join(str(u) for u in card["github_urls"]),
+                    ]
+                ).lower()
+                if needle not in haystack:
+                    continue
+            cards.append(card)
+
+        if sort_by == "id_desc":
+            cards.sort(key=lambda c: str(c["paper_id"]), reverse=True)
+        elif sort_by == "title":
+            cards.sort(key=lambda c: str(c["title"]).lower())
+        elif sort_by == "warnings_desc":
+            cards.sort(key=lambda c: int(c["warning_count"]), reverse=True)
+        else:
+            cards.sort(key=lambda c: str(c["paper_id"]))
         return cards
 
     def translate_paper_intro(
