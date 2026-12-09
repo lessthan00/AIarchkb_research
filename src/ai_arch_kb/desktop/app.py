@@ -34,6 +34,15 @@ _KATEX_HEAD_HTML = """
   .kb-math-view table { border-collapse: collapse; margin: 0.5rem 0; width: 100%; }
   .kb-math-view th, .kb-math-view td { border: 1px solid #334155; padding: 0.35rem 0.5rem; }
   .kb-math-view code { background: #1e293b; padding: 0.1rem 0.3rem; border-radius: 0.25rem; }
+  .kb-math-view img {
+    max-width: 100%;
+    height: auto;
+    background: #ffffff;
+    padding: 8px;
+    border-radius: 6px;
+    margin: 0.6rem 0;
+    display: block;
+  }
 </style>
 <script>
 window.kbRenderMath = function() {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdownify import markdownify as html_to_markdown
@@ -11,6 +12,21 @@ from ai_arch_kb.schemas import Anchor, AnomalyWarning, ParsedPaper
 
 _FIGURE_REF_RE = re.compile(r"\b(?:Figure|Fig\.)\s*(\d+)\b", re.IGNORECASE)
 _INLINE_DOLLAR_RE = re.compile(r"(?<!\\)\$")
+_ARXIV_LIKE_RE = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$")
+
+
+def _resolve_media_url(raw_src: str, paper_id: str, base_url: str) -> str:
+    src = raw_src.strip()
+    if not src or src.startswith(("http://", "https://", "data:")):
+        return src
+    effective_base = base_url.strip()
+    if not effective_base and _ARXIV_LIKE_RE.match(paper_id.strip()):
+        effective_base = f"https://arxiv.org/html/{paper_id.strip()}"
+    if not effective_base:
+        return src
+    if src.startswith("/") or src.startswith(paper_id.strip()):
+        return urljoin(effective_base.rstrip("/"), src)
+    return urljoin(effective_base.rstrip("/") + "/", src)
 
 
 def _clean_whitespace(text: str) -> str:
@@ -23,7 +39,7 @@ def _has_unbalanced_inline_math(text: str) -> bool:
     return len(dollars) % 2 == 1
 
 
-def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
+def parse_paper_html(html: str, paper_id: str, base_url: str = "") -> ParsedPaper:
     """Parse paper HTML into Markdown (via markdownify), anchor index, and anomaly warnings."""
     soup = BeautifulSoup(html, "lxml")
 
@@ -165,6 +181,24 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
                     text=caption_text,
                 )
             )
+
+    # Rewrite relative <img> URLs and convert <object type="image/..."> (e.g. arXiv SVG figures)
+    # into standard <img> tags so markdownify preserves them as renderable Markdown images.
+    if isinstance(root, Tag):
+        for img_node in root.find_all("img"):
+            raw_src = str(img_node.get("src", "") or "")
+            if raw_src:
+                img_node["src"] = _resolve_media_url(raw_src, paper_id, base_url)
+        for obj_node in list(root.find_all("object")):
+            obj_data = str(obj_node.get("data", "") or "")
+            obj_type = str(obj_node.get("type", "") or "").lower()
+            if obj_data and (
+                obj_type.startswith("image/")
+                or obj_data.lower().endswith((".svg", ".png", ".jpg", ".jpeg", ".webp"))
+            ):
+                resolved = _resolve_media_url(obj_data, paper_id, base_url)
+                new_img = soup.new_tag("img", src=resolved, alt=obj_data.split("/")[-1])
+                obj_node.replace_with(new_img)
 
     # Convert cleaned HTML body to Markdown using mature `markdownify` wheel
     raw_md = html_to_markdown(str(root), heading_style="ATX")

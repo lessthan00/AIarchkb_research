@@ -73,3 +73,29 @@ def test_parse_paper_html_preserves_unescaped_inline_and_display_latex() -> None
     sec_anchor = next(a for a in parsed.anchors if a.anchor_id == "sec-lif")
     assert r"\tau_{RC}" in sec_anchor.text
     assert "τ R C" not in sec_anchor.text
+
+
+def test_parse_paper_html_resolves_relative_img_and_svg_object_urls() -> None:
+    html = """<!DOCTYPE html>
+<html><head><title>Figure Media Test</title></head>
+<body><article>
+<section id="sec-fig">
+  <h2>1 Figures</h2>
+  <figure id="fig-1">
+    <object data="1510.08829v1/softlif.svg" type="image/svg+xml"></object>
+    <figcaption>Figure 1: Soft LIF SVG curve.</figcaption>
+  </figure>
+  <figure id="fig-2">
+    <img src="1510.08829v1/Figures/arch.png" alt="Architecture" />
+    <figcaption>Figure 2: PNG architecture diagram.</figcaption>
+  </figure>
+</section>
+</article></body></html>"""
+
+    parsed = parse_paper_html(
+        html,
+        paper_id="1510.08829",
+        base_url="https://arxiv.org/html/1510.08829",
+    )
+    assert "https://arxiv.org/html/1510.08829v1/softlif.svg" in parsed.markdown
+    assert "https://arxiv.org/html/1510.08829v1/Figures/arch.png" in parsed.markdown

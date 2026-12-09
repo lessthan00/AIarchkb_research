@@ -92,7 +92,11 @@ def save_source_bundle(
     meta: PaperMeta | None = None,
 ) -> tuple[Path, ParsedPaper]:
     """Parse HTML and archive immutable dual-source bundle (HTML + MD + anchors + meta)."""
-    parsed = parse_paper_html(html, paper_id=paper_id)
+    parsed = parse_paper_html(
+        html,
+        paper_id=paper_id,
+        base_url=meta.html_url if meta is not None else "",
+    )
     bundle_dir = sources_dir / paper_id
 
     github_urls = sorted(set(_GITHUB_URL_RE.findall(html)))
