@@ -7,7 +7,17 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
+from ai_arch_kb.config import (
+    SystemConfig,
+    apply_cpu_thread_guardrails,
+    read_api_settings,
+    save_api_settings,
+)
+from ai_arch_kb.ingest.arxiv_discovery import (
+    DeepSeekArxivQueryPlanner,
+    DiscoveryReport,
+    discover_arxiv_papers,
+)
 from ai_arch_kb.ingest.arxiv_fetcher import (
     BatchIngestReport,
     fetch_arxiv_html_paper,
@@ -20,6 +30,12 @@ from ai_arch_kb.ingest.extractor import (
     ClaimExtractionPipeline,
     ClaimExtractorProtocol,
     DeepSeekClaimExtractor,
+)
+from ai_arch_kb.ingest.paper_summary import (
+    DeepSeekIntroTranslator,
+    IntroTranslatorProtocol,
+    PaperSummaryCache,
+    extract_first_paragraph,
 )
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.ledger import BudgetLedger
@@ -67,6 +83,7 @@ class DesktopController:
         )
         self.review_queue = ReviewQueue(self.config.review_queue_path)
         self.validator = ClaimValidator()
+        self.summary_cache = PaperSummaryCache(self.config.staging_dir / "paper_summaries.json")
         self.workspace = WorkspaceManager(
             workspace_root=self.config.workspace_root,
             external_store_root=self.config.external_store_root,
@@ -101,7 +118,35 @@ class DesktopController:
             "daily_budget_usd": snap["daily_budget_usd"],
             "total_calls": snap["total_calls"],
             "deepseek_configured": bool(os.environ.get("DEEPSEEK_API_KEY", "").strip()),
+            "tier3_configured": bool(
+                os.environ.get("TIER3_API_KEY", "").strip()
+                or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            ),
         }
+
+    def get_api_settings(self, env_path: Path | None = None) -> dict[str, str]:
+        return read_api_settings(env_path=env_path)
+
+    def update_api_settings(
+        self,
+        settings: dict[str, str],
+        env_path: Path | None = None,
+    ) -> Path:
+        saved_path = save_api_settings(settings, env_path=env_path)
+        refreshed = SystemConfig.from_env()
+        self.config = SystemConfig(
+            runtime_root=self.config.runtime_root,
+            external_store_root=self.config.external_store_root,
+            max_cpu_threads=self.config.max_cpu_threads,
+            single_call_budget_usd=refreshed.single_call_budget_usd,
+            daily_budget_usd=refreshed.daily_budget_usd,
+            max_fix_loops=refreshed.max_fix_loops,
+            max_retrieval_hops=refreshed.max_retrieval_hops,
+            models=refreshed.models,
+        )
+        self.ledger.single_call_budget_usd = self.config.single_call_budget_usd
+        self.ledger.daily_budget_usd = self.config.daily_budget_usd
+        return saved_path
 
     def set_chassis_writable(self, writable: bool, reason: str = "desktop panel toggle") -> bool:
         if writable:
@@ -135,6 +180,122 @@ class DesktopController:
             "anchors": anchors,
             "warnings": warnings,
         }
+
+    def get_paper_card(self, paper_id: str) -> dict[str, Any]:
+        bundle = self.read_paper_bundle(paper_id)
+        meta: dict[str, Any] = bundle["meta"]
+        warnings: list[dict[str, Any]] = bundle["warnings"]
+        anchors: list[dict[str, Any]] = bundle["anchors"]
+        abs_url = str(meta.get("abs_url") or f"https://arxiv.org/abs/{paper_id}")
+        html_url = str(meta.get("html_url") or f"https://arxiv.org/html/{paper_id}")
+        ar5iv_url = f"https://ar5iv.labs.arxiv.org/html/{paper_id}"
+        needs_review = len(warnings) > 0 or len(anchors) == 0
+        first_para = extract_first_paragraph(str(bundle["markdown"]))
+        zh_intro = self.summary_cache.get(paper_id)
+        return {
+            "paper_id": paper_id,
+            "title": str(meta.get("title") or paper_id),
+            "authors": list(meta.get("authors") or []),
+            "published": str(meta.get("published") or "")[:10],
+            "source_priority": int(meta.get("source_priority") or 1),
+            "abs_url": abs_url,
+            "html_url": html_url,
+            "ar5iv_url": ar5iv_url,
+            "github_urls": list(meta.get("github_urls") or []),
+            "anchor_count": len(anchors),
+            "warning_count": len(warnings),
+            "warnings": warnings,
+            "needs_review": needs_review,
+            "format_status": "需要人工审查" if needs_review else "格式没问题",
+            "first_paragraph": first_para,
+            "zh_intro": zh_intro,
+        }
+
+    def list_paper_cards(self) -> list[dict[str, Any]]:
+        cards: list[dict[str, Any]] = []
+        for pid in self.list_papers():
+            try:
+                cards.append(self.get_paper_card(pid))
+            except FileNotFoundError:
+                continue
+        return cards
+
+    def translate_paper_intro(
+        self,
+        paper_id: str,
+        translator: IntroTranslatorProtocol | None = None,
+        force: bool = False,
+    ) -> str:
+        clean_id = paper_id.strip()
+        if not force:
+            cached = self.summary_cache.get(clean_id)
+            if cached:
+                return cached
+
+        bundle = self.read_paper_bundle(clean_id)
+        title = str(bundle["meta"].get("title") or clean_id)
+        first_para = extract_first_paragraph(str(bundle["markdown"]))
+        if not first_para:
+            raise ValueError(f"No substantive first paragraph found in paper {clean_id}")
+
+        active_translator = translator
+        if active_translator is None:
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            active_translator = DeepSeekIntroTranslator(
+                api_key=api_key,
+                base_url=self.config.models.tier1_base_url,
+                model=self.config.models.tier1_model,
+                ledger=self.ledger,
+            )
+
+        zh_intro = active_translator.translate(title=title, first_paragraph=first_para)
+        self.summary_cache.set(clean_id, zh_intro)
+        return zh_intro
+
+    def discover_arxiv_to_csv(
+        self,
+        topic: str,
+        csv_path: Path | None = None,
+        category: str = "",
+        use_ai: bool = True,
+        max_results: int = 10,
+        append: bool = True,
+    ) -> DiscoveryReport:
+        target_csv = csv_path or self.default_catalog_path()
+        queries: list[str] | None = None
+        resolved_category = category.strip() or "Discovered"
+        tags: list[str] = []
+
+        if use_ai:
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError(
+                    "DEEPSEEK_API_KEY is not set. Configure it in Tab 1 or turn off AI expansion."
+                )
+            planner = DeepSeekArxivQueryPlanner(
+                api_key=api_key,
+                base_url=self.config.models.tier1_base_url,
+                model=self.config.models.tier1_model,
+                ledger=self.ledger,
+            )
+            plan = planner.plan_queries(topic=topic.strip())
+            if plan.queries:
+                queries = plan.queries
+            if not category.strip() and plan.category.strip():
+                resolved_category = plan.category.strip()
+            tags = plan.tags
+
+        return discover_arxiv_papers(
+            topic=topic.strip(),
+            csv_path=target_csv,
+            category=resolved_category,
+            queries=queries,
+            default_tags=tags,
+            max_results_per_query=max_results,
+            append=append,
+        )
 
     def ingest_local_html(self, paper_id: str, html_path: Path) -> ParsedPaper:
         html_text = html_path.read_text(encoding="utf-8")

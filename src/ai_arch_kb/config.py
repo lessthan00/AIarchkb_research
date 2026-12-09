@@ -6,15 +6,75 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv, set_key
+
+API_SETTING_KEYS: tuple[str, ...] = (
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "TIER1_MODEL",
+    "TIER3_API_KEY",
+    "TIER3_BASE_URL",
+    "TIER3_MODEL",
+    "OPENAI_API_KEY",
+    "SINGLE_CALL_BUDGET_USD",
+    "DAILY_BUDGET_USD",
+)
+
+
+def default_env_path() -> Path:
+    """Resolve the repository-root .env file (or cwd/.env fallback)."""
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    if repo_env.parent.exists():
+        return repo_env
+    return Path.cwd() / ".env"
 
 
 def load_dotenv_file(env_path: Path | None = None) -> bool:
     """Load key=value pairs from .env using python-dotenv without overwriting existing vars."""
-    target = env_path or (Path.cwd() / ".env")
+    target = env_path or default_env_path()
     if not target.exists() or not target.is_file():
         return False
     return bool(load_dotenv(dotenv_path=target, override=False))
+
+
+def read_api_settings(env_path: Path | None = None) -> dict[str, str]:
+    """Read editable API & budget settings from .env merged with current process env."""
+    target = env_path or default_env_path()
+    file_vals: dict[str, str | None] = dotenv_values(target) if target.exists() else {}
+    defaults = {
+        "DEEPSEEK_API_KEY": "",
+        "DEEPSEEK_BASE_URL": "https://api.deepseek.com/v1",
+        "TIER1_MODEL": "deepseek-chat",
+        "TIER3_API_KEY": "",
+        "TIER3_BASE_URL": "https://api.deepseek.com/v1",
+        "TIER3_MODEL": "deepseek-reasoner",
+        "OPENAI_API_KEY": "",
+        "SINGLE_CALL_BUDGET_USD": "0.25",
+        "DAILY_BUDGET_USD": "2.00",
+    }
+    result: dict[str, str] = {}
+    for key in API_SETTING_KEYS:
+        val = file_vals.get(key)
+        if val is None:
+            val = os.environ.get(key, defaults[key])
+        result[key] = str(val).strip()
+    return result
+
+
+def save_api_settings(settings: dict[str, str], env_path: Path | None = None) -> Path:
+    """Persist API & budget settings to local .env and sync os.environ immediately."""
+    target = env_path or default_env_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_text("# Local AI Arch KB configuration (never commit)\n", encoding="utf-8")
+
+    for key, raw_val in settings.items():
+        if key not in API_SETTING_KEYS:
+            continue
+        cleaned = str(raw_val).strip()
+        set_key(str(target), key, cleaned, quote_mode="never")
+        os.environ[key] = cleaned
+    return target
 
 
 @dataclass(frozen=True)

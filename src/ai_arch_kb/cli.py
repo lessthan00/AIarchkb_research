@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
+from ai_arch_kb.ingest.arxiv_discovery import DeepSeekArxivQueryPlanner, discover_arxiv_papers
 from ai_arch_kb.ingest.arxiv_fetcher import (
     fetch_arxiv_html_paper,
     ingest_arxiv_csv,
@@ -177,6 +178,62 @@ def cmd_ingest_csv(
     )
     for aid, err in report.failed.items():
         console.print(f"  [red]FAILED {aid}:[/red] {err}")
+
+
+@app.command("discover-arxiv")
+def cmd_discover_arxiv(
+    topic: Annotated[str, typer.Argument(help="Research topic or arXiv search query")],
+    csv_path: Annotated[Path | None, typer.Option("--csv", help="Target CSV catalog path")] = None,
+    category: Annotated[str, typer.Option("--category", help="Category label for new rows")] = "",
+    max_results: Annotated[int, typer.Option("--max-results", help="Max results per query")] = 10,
+    ai: Annotated[
+        bool, typer.Option("--ai/--no-ai", help="Use Tier-1 AI to expand arXiv API queries")
+    ] = True,
+    append: Annotated[
+        bool, typer.Option("--append/--no-append", help="Append newly discovered IDs to CSV")
+    ] = True,
+) -> None:
+    """Programmatically discover new arXiv IDs (with optional AI query expansion) and update CSV."""
+    cfg, _perm, _store, ledger = _ctx()
+    target_csv = csv_path or (
+        Path(__file__).resolve().parents[2] / "catalogs" / "ai_architecture_papers.csv"
+    )
+    queries: list[str] | None = None
+    resolved_cat = category.strip() or "Discovered"
+    tags: list[str] = []
+
+    if ai:
+        api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not api_key:
+            console.print("[red]DEEPSEEK_API_KEY is required for --ai query expansion.[/red]")
+            raise typer.Exit(code=1)
+        planner = DeepSeekArxivQueryPlanner(
+            api_key=api_key,
+            base_url=cfg.models.tier1_base_url,
+            model=cfg.models.tier1_model,
+            ledger=ledger,
+        )
+        plan = planner.plan_queries(topic)
+        queries = plan.queries or [topic]
+        if not category.strip() and plan.category.strip():
+            resolved_cat = plan.category.strip()
+        tags = plan.tags
+
+    report = discover_arxiv_papers(
+        topic=topic,
+        csv_path=target_csv,
+        category=resolved_cat,
+        queries=queries,
+        default_tags=tags,
+        max_results_per_query=max_results,
+        append=append,
+    )
+    console.print(
+        f"[green]Discovered {len(report.added_rows)} new papers[/green] "
+        f"(fetched={report.total_fetched}, skipped_existing={report.skipped_existing})"
+    )
+    for row in report.added_rows:
+        console.print(f"  - [{row.arxiv_id}] ({row.year}) {row.title}")
 
 
 @app.command("snapshot-repo")

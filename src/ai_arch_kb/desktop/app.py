@@ -78,15 +78,103 @@ def build_desktop_ui(controller: DesktopController) -> None:
                     )
 
                 with ui.card().classes("w-full max-w-4xl mt-4"):
-                    ui.label("系统路径与运行状态").classes("text-base font-semibold")
-                    st = controller.get_status()
-                    ds_status = "已配置" if st["deepseek_configured"] else "未配置（请填 .env）"
-                    ui.markdown(
-                        f"- **运行时目录 (`AI_ARCH_KB_ROOT`)**: `{st['runtime_root']}`\n"
-                        f"- **外置大文件目录 (`external_store`)**: `{st['external_store_root']}`\n"
-                        f"- **DeepSeek API Key**: {ds_status}\n"
-                        f"- **今日 API 调用次数**: `{st['total_calls']}`"
+                    ui.label("API Key 与模型配置（写入本地 .env，立即生效）").classes(
+                        "text-base font-semibold"
                     )
+                    ui.label(
+                        "配置保存在项目根目录 .env（已被 .gitignore 忽略，不会提交到 Git）。"
+                        "三档 Key 留空时默认复用 DeepSeek Key。"
+                    ).classes("text-xs text-slate-400")
+                    api_cfg = controller.get_api_settings()
+                    with ui.row().classes("w-full gap-3"):
+                        ds_key_in = ui.input(
+                            "DEEPSEEK_API_KEY（一档/二档，三档默认回退）",
+                            value=api_cfg["DEEPSEEK_API_KEY"],
+                            password=True,
+                            password_toggle_button=True,
+                        ).classes("flex-1")
+                        ds_url_in = ui.input(
+                            "DEEPSEEK_BASE_URL",
+                            value=api_cfg["DEEPSEEK_BASE_URL"],
+                        ).classes("w-72")
+                        t1_model_in = ui.input(
+                            "一档模型 (TIER1_MODEL)",
+                            value=api_cfg["TIER1_MODEL"],
+                        ).classes("w-44")
+                    with ui.row().classes("w-full gap-3"):
+                        t3_key_in = ui.input(
+                            "TIER3_API_KEY（可选独立三档 Key）",
+                            value=api_cfg["TIER3_API_KEY"],
+                            password=True,
+                            password_toggle_button=True,
+                        ).classes("flex-1")
+                        t3_url_in = ui.input(
+                            "TIER3_BASE_URL",
+                            value=api_cfg["TIER3_BASE_URL"],
+                        ).classes("w-72")
+                        t3_model_in = ui.input(
+                            "三档模型 (TIER3_MODEL)",
+                            value=api_cfg["TIER3_MODEL"],
+                        ).classes("w-44")
+                    with ui.row().classes("w-full gap-3 items-center"):
+                        oai_key_in = ui.input(
+                            "OPENAI_API_KEY（可选，阶段 2 Embedding）",
+                            value=api_cfg["OPENAI_API_KEY"],
+                            password=True,
+                            password_toggle_button=True,
+                        ).classes("flex-1")
+                        single_budget_in = ui.input(
+                            "单次预算上限 (USD)",
+                            value=api_cfg["SINGLE_CALL_BUDGET_USD"],
+                        ).classes("w-40")
+                        daily_budget_in = ui.input(
+                            "单日预算上限 (USD)",
+                            value=api_cfg["DAILY_BUDGET_USD"],
+                        ).classes("w-40")
+
+                    def save_api_cfg() -> None:
+                        try:
+                            saved = controller.update_api_settings(
+                                {
+                                    "DEEPSEEK_API_KEY": ds_key_in.value or "",
+                                    "DEEPSEEK_BASE_URL": ds_url_in.value or "",
+                                    "TIER1_MODEL": t1_model_in.value or "deepseek-chat",
+                                    "TIER3_API_KEY": t3_key_in.value or "",
+                                    "TIER3_BASE_URL": t3_url_in.value or "",
+                                    "TIER3_MODEL": t3_model_in.value or "deepseek-reasoner",
+                                    "OPENAI_API_KEY": oai_key_in.value or "",
+                                    "SINGLE_CALL_BUDGET_USD": single_budget_in.value or "0.25",
+                                    "DAILY_BUDGET_USD": daily_budget_in.value or "2.00",
+                                }
+                            )
+                            refresh_status_md()
+                            refresh_header()
+                            ui.notify(f"API 配置已写入 {saved} 并立即生效", type="positive")
+                        except Exception as exc:
+                            ui.notify(f"保存配置失败: {exc}", type="negative")
+
+                    ui.button("保存 API 配置到 .env", on_click=save_api_cfg).props("color=primary")
+
+                with ui.card().classes("w-full max-w-4xl mt-4"):
+                    ui.label("系统路径与运行状态").classes("text-base font-semibold")
+                    sys_status_md = ui.markdown("")
+
+                    def refresh_status_md() -> None:
+                        st = controller.get_status()
+                        ds_status = (
+                            "已配置" if st["deepseek_configured"] else "未配置（可在上方填写）"
+                        )
+                        t3_status = "已就绪" if st["tier3_configured"] else "未配置"
+                        sys_status_md.set_content(
+                            f"- **运行时目录 (`AI_ARCH_KB_ROOT`)**: `{st['runtime_root']}`\n"
+                            f"- **外置大文件目录 (`external_store`)**: "
+                            f"`{st['external_store_root']}`\n"
+                            f"- **DeepSeek 一档/二档 Key**: {ds_status}\n"
+                            f"- **三档反方质询 Key**: {t3_status}\n"
+                            f"- **今日 API 调用次数**: `{st['total_calls']}`"
+                        )
+
+                    refresh_status_md()
 
             # --- Tab 2: Paper Ingest & Dual-Source Viewer ---
             with ui.tab_panel(tab_ingest):
@@ -191,6 +279,108 @@ def build_desktop_ui(controller: DesktopController) -> None:
                     ui.button("开始批量 CSV 导入", on_click=do_ingest_csv).props("color=positive")
 
                 with ui.card().classes("w-full mt-4"):
+                    ui.label(
+                        "自动化发现新 arXiv 论文并追加到 CSV（程序查官方 API + 可选 AI 扩展检索式）"
+                    ).classes("font-semibold")
+                    ui.label(
+                        "AI 仅负责将研究主题扩展为精准 arXiv 检索式，"
+                        "真实论文 ID 全部由程序调用 arXiv 官方 API 获取并自动去重写入 CSV。"
+                    ).classes("text-xs text-slate-400")
+                    with ui.row().classes("w-full items-center gap-3"):
+                        disc_topic_in = ui.input(
+                            "研究主题或关键词（例如：稀疏注意力、MoE 路由、测试时扩展）"
+                        ).classes("flex-1")
+                        disc_cat_in = ui.input("目标分类（留空自动归类）").classes("w-44")
+                        disc_max_in = ui.number(
+                            "每查询上限",
+                            value=8,
+                            min=1,
+                            max=30,
+                            step=1,
+                        ).classes("w-28")
+                        disc_ai_sw = ui.switch("AI 扩展检索式", value=True)
+                    disc_status = ui.label("").classes("text-xs text-slate-300")
+
+                    async def do_discover_arxiv() -> None:
+                        topic = (disc_topic_in.value or "").strip()
+                        if not topic:
+                            ui.notify("请输入要检索的研究主题或关键词。", type="warning")
+                            return
+                        target_csv = (
+                            Path(csv_path_in.value.strip())
+                            if csv_path_in.value and csv_path_in.value.strip()
+                            else controller.default_catalog_path()
+                        )
+                        disc_status.text = "正在查询 arXiv 官方 API 并自动去重写入 CSV..."
+                        try:
+                            rep = await run.io_bound(
+                                controller.discover_arxiv_to_csv,
+                                topic,
+                                target_csv,
+                                (disc_cat_in.value or "").strip(),
+                                bool(disc_ai_sw.value),
+                                max(1, int(disc_max_in.value or 8)),
+                                True,
+                            )
+                            summary = (
+                                f"发现完成：新增 {len(rep.added_rows)} 篇写入 CSV | "
+                                f"去重跳过 {rep.skipped_existing} 篇 | "
+                                f"检索式: {', '.join(rep.queries_used)}"
+                            )
+                            disc_status.text = summary
+                            csv_cat_in.options = ["全部"] + controller.list_csv_categories(
+                                target_csv
+                            )
+                            csv_cat_in.update()
+                            refresh_header()
+                            ui.notify(summary, type="positive")
+                        except Exception as exc:
+                            disc_status.text = f"自动发现失败: {exc}"
+                            ui.notify(f"自动发现失败: {exc}", type="negative")
+
+                    ui.button("自动检索新 arXiv ID 并追加到 CSV", on_click=do_discover_arxiv).props(
+                        "color=accent"
+                    )
+
+                with ui.card().classes("w-full mt-4"):
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label(
+                            "已导入论文总览（ID / 中文简介 / 官网直达 / 格式审查状态）"
+                        ).classes("font-semibold")
+                        with ui.row().classes("gap-2"):
+
+                            async def do_translate_all_missing() -> None:
+                                cards = controller.list_paper_cards()
+                                missing = [c["paper_id"] for c in cards if not c["zh_intro"]]
+                                if not missing:
+                                    ui.notify("所有已导入论文均已有中文简介。", type="info")
+                                    return
+                                ui.notify(
+                                    f"开始翻译 {len(missing)} 篇论文的第一段中文简介...",
+                                    type="info",
+                                )
+                                done = 0
+                                for pid in missing:
+                                    try:
+                                        await run.io_bound(controller.translate_paper_intro, pid)
+                                        done += 1
+                                    except Exception as exc:
+                                        ui.notify(f"翻译 {pid} 失败: {exc}", type="negative")
+                                        break
+                                render_paper_cards()
+                                refresh_header()
+                                ui.notify(f"已完成 {done} 篇论文首段中文翻译", type="positive")
+
+                            ui.button(
+                                "批量翻译缺失中文简介",
+                                on_click=do_translate_all_missing,
+                            ).props("dense color=secondary")
+                            ui.button("刷新论文列表", on_click=lambda: render_paper_cards()).props(
+                                "dense flat"
+                            )
+                    paper_cards_box = ui.column().classes("w-full gap-3 mt-2")
+
+                with ui.card().classes("w-full mt-4"):
                     ui.label("双源本对照阅读器（Markdown + 锚点预警 + 一档自动抽取）").classes(
                         "font-semibold"
                     )
@@ -214,6 +404,124 @@ def build_desktop_ui(controller: DesktopController) -> None:
                         "请选择一篇论文查看转换后的 Markdown 与预警信息。"
                     ).classes("w-full max-h-96 overflow-y-auto bg-slate-900 p-3 rounded")
                     warnings_box = ui.column().classes("w-full")
+
+                    def render_paper_cards() -> None:
+                        paper_cards_box.clear()
+                        cards = controller.list_paper_cards()
+                        with paper_cards_box:
+                            if not cards:
+                                ui.label("尚未导入论文，请在上方拉取或批量导入。").classes(
+                                    "text-slate-400 text-sm"
+                                )
+                                return
+                            for card in cards:
+                                pid = str(card["paper_id"])
+                                needs_review = bool(card["needs_review"])
+                                with ui.card().classes("w-full bg-slate-900/70"):
+                                    with ui.row().classes("w-full items-center justify-between"):
+                                        with ui.row().classes("items-center gap-2"):
+                                            ui.badge(f"ID: {pid}", color="primary")
+                                            ui.label(str(card["title"])).classes(
+                                                "font-semibold text-sm"
+                                            )
+                                        with ui.row().classes("items-center gap-2"):
+                                            if needs_review:
+                                                warn_cnt = card["warning_count"]
+                                                ui.badge(
+                                                    f"需要人工审查（{warn_cnt} 条预警）",
+                                                    color="negative",
+                                                )
+                                            else:
+                                                ui.badge("格式没问题", color="positive")
+                                            ui.badge(
+                                                f"锚点: {card['anchor_count']}",
+                                                color="grey",
+                                            ).props("outline")
+                                    meta_parts = []
+                                    if card["published"]:
+                                        meta_parts.append(f"发布: {card['published']}")
+                                    if card["authors"]:
+                                        authors_str = ", ".join(card["authors"][:4])
+                                        if len(card["authors"]) > 4:
+                                            authors_str += " et al."
+                                        meta_parts.append(f"作者: {authors_str}")
+                                    if meta_parts:
+                                        ui.label(" | ".join(meta_parts)).classes(
+                                            "text-xs text-slate-400"
+                                        )
+
+                                    # Official external links
+                                    with ui.row().classes("items-center gap-4 text-xs mt-1"):
+                                        ui.link(
+                                            "arXiv 官网摘要页 ↗",
+                                            str(card["abs_url"]),
+                                            new_tab=True,
+                                        ).classes("text-sky-400")
+                                        ui.link(
+                                            "arXiv HTML 原文 ↗",
+                                            str(card["html_url"]),
+                                            new_tab=True,
+                                        ).classes("text-sky-400")
+                                        ui.link(
+                                            "ar5iv 备用页 ↗",
+                                            str(card["ar5iv_url"]),
+                                            new_tab=True,
+                                        ).classes("text-slate-400")
+                                        for gh_url in card["github_urls"][:2]:
+                                            ui.link(
+                                                f"GitHub ↗ ({gh_url.split('/')[-1]})",
+                                                str(gh_url),
+                                                new_tab=True,
+                                            ).classes("text-emerald-400")
+
+                                    # Chinese first-paragraph summary or English snippet
+                                    if card["zh_intro"]:
+                                        ui.label(f"中文简介：{card['zh_intro']}").classes(
+                                            "text-sm text-emerald-200 mt-1"
+                                        )
+                                    elif card["first_paragraph"]:
+                                        snippet = str(card["first_paragraph"])[:260]
+                                        ui.label(f"原文首段：{snippet}...").classes(
+                                            "text-xs text-slate-300 mt-1"
+                                        )
+
+                                    with ui.row().classes("items-center gap-2 mt-2"):
+
+                                        def _inspect(target_pid: str = pid) -> None:
+                                            paper_select.value = target_pid
+                                            paper_select.update()
+
+                                        async def _translate_one(target_pid: str = pid) -> None:
+                                            try:
+                                                await run.io_bound(
+                                                    controller.translate_paper_intro, target_pid
+                                                )
+                                                render_paper_cards()
+                                                refresh_header()
+                                                ui.notify(
+                                                    f"{target_pid} 中文简介翻译完成",
+                                                    type="positive",
+                                                )
+                                            except Exception as exc:
+                                                ui.notify(f"翻译失败: {exc}", type="negative")
+
+                                        async def _extract_one(target_pid: str = pid) -> None:
+                                            paper_select.value = target_pid
+                                            paper_select.update()
+                                            await do_extract_claims()
+
+                                        ui.button("查看全文与预警", on_click=_inspect).props(
+                                            "dense flat"
+                                        )
+                                        if not card["zh_intro"]:
+                                            ui.button(
+                                                "翻译第一段中文简介",
+                                                on_click=_translate_one,
+                                            ).props("dense color=secondary")
+                                        ui.button(
+                                            "一档抽取结论",
+                                            on_click=_extract_one,
+                                        ).props("dense color=accent")
 
                     async def do_extract_claims() -> None:
                         selected = paper_select.value
@@ -272,6 +580,9 @@ def build_desktop_ui(controller: DesktopController) -> None:
                     def refresh_paper_selector() -> None:
                         paper_select.options = controller.list_papers()
                         paper_select.update()
+                        render_paper_cards()
+
+                    render_paper_cards()
 
             # --- Tab 3: Human Review Queue ---
             with ui.tab_panel(tab_review):
