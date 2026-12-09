@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
+import shutil
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -259,49 +262,224 @@ def ingest_arxiv_csv(
     return report
 
 
+_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".cc",
+        ".cu",
+        ".cuh",
+        ".triton",
+        ".rs",
+        ".go",
+        ".java",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".sh",
+        ".ps1",
+        ".bat",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".json",
+        ".md",
+        ".rst",
+        ".txt",
+        ".cmake",
+    }
+)
+_CODE_FILENAMES: frozenset[str] = frozenset(
+    {
+        "makefile",
+        "dockerfile",
+        "cmakelists.txt",
+        "license",
+        "readme",
+        "setup.py",
+        "pyproject.toml",
+        "requirements.txt",
+    }
+)
+_PRUNE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+
+
+def _force_rmtree(path: Path) -> None:
+    """Remove directory tree on Windows even if .git packfiles are read-only."""
+
+    def _on_err(func: Callable[..., object], fpath: str, _exc: object) -> None:
+        os.chmod(fpath, stat.S_IWRITE)
+        func(fpath)
+
+    shutil.rmtree(path, onexc=_on_err)
+
+
+def _prune_non_code_files(root_dir: Path, max_file_bytes: int = 512 * 1024) -> tuple[int, int, int]:
+    """Keep only lightweight source code & config files; prune binaries, weights, and .git."""
+    kept_files = 0
+    pruned_files = 0
+    total_bytes = 0
+
+    for current, dirs, files in os.walk(root_dir, topdown=True):
+        cur_path = Path(current)
+        for dname in list(dirs):
+            if dname.lower() in _PRUNE_DIRS:
+                target = cur_path / dname
+                if dname.lower() != ".git":
+                    pruned_files += sum(1 for p in target.rglob("*") if p.is_file())
+                _force_rmtree(target)
+                dirs.remove(dname)
+
+        for fname in files:
+            fpath = cur_path / fname
+            if fname == "snapshot_meta.json" and cur_path == root_dir:
+                continue
+            ext = fpath.suffix.lower()
+            is_code = ext in _CODE_EXTENSIONS or fname.lower() in _CODE_FILENAMES
+            try:
+                fsize = fpath.stat().st_size
+            except OSError:
+                fsize = max_file_bytes + 1
+
+            if is_code and fsize <= max_file_bytes:
+                kept_files += 1
+                total_bytes += fsize
+            else:
+                os.chmod(fpath, stat.S_IWRITE)
+                fpath.unlink(missing_ok=True)
+                pruned_files += 1
+
+    # Remove empty directories bottom-up
+    for current, _dirs, _files in os.walk(root_dir, topdown=False):
+        cur_path = Path(current)
+        if cur_path != root_dir and not any(cur_path.iterdir()):
+            cur_path.rmdir()
+
+    return kept_files, pruned_files, total_bytes
+
+
 def snapshot_github_repo(
     repo_url: str,
     snapshots_dir: Path,
     permission_controller: PermissionController,
     commit_sha: str | None = None,
     name: str | None = None,
+    code_only: bool = True,
+    max_file_bytes: int = 512 * 1024,
 ) -> Path:
-    """Clone a GitHub repository, lock to a specific commit SHA, and protect as read-only."""
-    repo_name = name or repo_url.rstrip("/").split("/")[-1].removesuffix(".git")
+    """Shallow-clone (--depth 1) a GitHub repo, prune non-code/large assets, and lock read-only."""
+    repo_name = name or re.split(r"[/\\]", repo_url.rstrip("/\\"))[-1].removesuffix(".git")
     target_dir = snapshots_dir / repo_name
+
+    git_env = dict(os.environ)
+    git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
 
     with permission_controller.writable_scope(f"snapshot github repo {repo_name}"):
         snapshots_dir.mkdir(parents=True, exist_ok=True)
-        if not target_dir.exists():
+        if target_dir.exists():
+            _force_rmtree(target_dir)
+
+        base_cmd = [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+            "--no-recurse-submodules",
+        ]
+        filter_cmd = [*base_cmd, f"--filter=blob:limit={max_file_bytes}", repo_url, str(target_dir)]
+        try:
             subprocess.run(
-                ["git", "clone", "--depth", "50", repo_url, str(target_dir)],
+                filter_cmd,
                 check=True,
                 capture_output=True,
                 text=True,
+                env=git_env,
             )
+        except subprocess.CalledProcessError:
+            if target_dir.exists():
+                _force_rmtree(target_dir)
+            subprocess.run(
+                [*base_cmd, repo_url, str(target_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+
         if commit_sha:
             subprocess.run(
-                ["git", "-C", str(target_dir), "checkout", commit_sha],
+                ["git", "-C", str(target_dir), "fetch", "--depth", "1", "origin", commit_sha],
                 check=True,
                 capture_output=True,
                 text=True,
+                env=git_env,
             )
+            subprocess.run(
+                ["git", "-C", str(target_dir), "checkout", "FETCH_HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+
         head_proc = subprocess.run(
             ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
+            env=git_env,
         )
         locked_sha = head_proc.stdout.strip()
+
+        kept_files = 0
+        pruned_files = 0
+        total_bytes = 0
+        if code_only:
+            kept_files, pruned_files, total_bytes = _prune_non_code_files(
+                target_dir,
+                max_file_bytes=max_file_bytes,
+            )
+        else:
+            for f in target_dir.rglob("*"):
+                if f.is_file():
+                    kept_files += 1
+                    total_bytes += f.stat().st_size
+
         snapshot_meta = {
             "repo_url": repo_url,
             "repo_name": repo_name,
             "locked_commit_sha": locked_sha,
+            "code_only": code_only,
+            "kept_files": kept_files,
+            "pruned_files": pruned_files,
+            "total_size_kb": round(total_bytes / 1024.0, 2),
             "source_priority": 2,
             "captured_at": datetime.now(UTC).isoformat(),
         }
         (target_dir / "snapshot_meta.json").write_text(
-            json.dumps(snapshot_meta, indent=2),
+            json.dumps(snapshot_meta, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
     return target_dir

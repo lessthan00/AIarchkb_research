@@ -894,11 +894,43 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                             new_tab=True,
                                         ).classes("text-slate-400")
                                         for gh_url in card["github_urls"][:2]:
+                                            repo_short = str(gh_url).rstrip("/").split("/")[-1]
                                             ui.link(
-                                                f"GitHub ↗ ({gh_url.split('/')[-1]})",
+                                                f"GitHub ↗ ({repo_short})",
                                                 str(gh_url),
                                                 new_tab=True,
                                             ).classes("text-emerald-400")
+
+                                            async def _snap_gh(
+                                                target_url: str = str(gh_url),
+                                            ) -> None:
+                                                ui.notify(
+                                                    f"正在浅克隆纯代码快照 (--depth 1): "
+                                                    f"{target_url} ...",
+                                                    type="info",
+                                                )
+                                                try:
+                                                    snap_dir = await run.io_bound(
+                                                        controller.snapshot_repo,
+                                                        target_url,
+                                                        None,
+                                                        True,
+                                                    )
+                                                    render_snapshots()
+                                                    ui.notify(
+                                                        f"纯代码快照已锁定：{snap_dir.name}",
+                                                        type="positive",
+                                                    )
+                                                except Exception as exc:
+                                                    ui.notify(
+                                                        f"拉取代码快照失败: {exc}",
+                                                        type="negative",
+                                                    )
+
+                                            ui.button(
+                                                "拉取纯代码快照",
+                                                on_click=_snap_gh,
+                                            ).props("dense flat size=sm color=emerald")
 
                                     # Chinese first-paragraph summary or English snippet
                                     if card["zh_intro"]:
@@ -1325,6 +1357,79 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                     )
 
                 render_experiments()
+
+                with ui.card().classes("w-full mt-6"):
+                    ui.label(
+                        "已锁定的论文官方代码快照"
+                        "（--depth 1 浅克隆 · 仅保留源码 · 自动过滤权重与大依赖）"
+                    ).classes("font-semibold")
+                    ui.label(
+                        f"快照存储位置（只读底盘）：{controller.config.github_snapshots_dir}"
+                    ).classes("text-xs text-emerald-300")
+                    with ui.row().classes("w-full items-center gap-3 mt-1"):
+                        gh_url_in = ui.input(
+                            "GitHub 仓库 URL（例如 https://github.com/Dao-AILab/flash-attention）"
+                        ).classes("flex-1")
+                        gh_sha_in = ui.input("指定 Commit SHA（可选）").classes("w-52")
+
+                        async def do_snapshot_manual() -> None:
+                            url = (gh_url_in.value or "").strip()
+                            if not url:
+                                ui.notify("请输入 GitHub 仓库 URL。", type="warning")
+                                return
+                            ui.notify("正在 --depth 1 浅克隆并裁剪非代码大文件...", type="info")
+                            try:
+                                snap_dir = await run.io_bound(
+                                    controller.snapshot_repo,
+                                    url,
+                                    (gh_sha_in.value or "").strip() or None,
+                                    True,
+                                )
+                                render_snapshots()
+                                ui.notify(f"纯代码快照已只读锁定：{snap_dir.name}", type="positive")
+                            except Exception as exc:
+                                ui.notify(f"拉取失败: {exc}", type="negative")
+
+                        ui.button("拉取纯代码快照", on_click=do_snapshot_manual).props(
+                            "color=secondary"
+                        )
+                    snapshots_box = ui.column().classes("w-full gap-2 mt-3")
+
+                    def render_snapshots() -> None:
+                        snapshots_box.clear()
+                        snaps = controller.list_github_snapshots()
+                        with snapshots_box:
+                            if not snaps:
+                                ui.label("暂未拉取任何论文代码快照。").classes(
+                                    "text-xs text-slate-400"
+                                )
+                                return
+                            for s in snaps:
+                                lp = str(s["local_path"])
+                                with (
+                                    ui.card().classes("w-full bg-slate-900/70"),
+                                    ui.row().classes("w-full items-center justify-between"),
+                                ):
+                                    with ui.column().classes("gap-0"):
+                                        ui.label(
+                                            f"{s['repo_name']}  "
+                                            f"(SHA: {str(s.get('locked_commit_sha', ''))[:10]})"
+                                        ).classes("font-semibold text-sm")
+                                        ui.label(
+                                            f"保留源码: {s.get('kept_files', 0)} 个 | "
+                                            f"过滤大文件/依赖: {s.get('pruned_files', 0)} 个 | "
+                                            f"总占用: {s.get('total_size_kb', 0.0)} KB"
+                                        ).classes("text-xs text-slate-300")
+
+                                    def _open_snap(target_p: str = lp) -> None:
+                                        if hasattr(os, "startfile"):
+                                            os.startfile(target_p)
+
+                                    ui.button("打开代码目录 ↗", on_click=_open_snap).props(
+                                        "dense flat"
+                                    )
+
+                    render_snapshots()
 
         refresh_header()
 

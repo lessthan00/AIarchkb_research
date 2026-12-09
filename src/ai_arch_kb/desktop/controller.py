@@ -629,13 +629,46 @@ class DesktopController:
             limit=limit,
         )
 
-    def snapshot_repo(self, repo_url: str, commit_sha: str | None = None) -> Path:
+    def snapshot_repo(
+        self,
+        repo_url: str,
+        commit_sha: str | None = None,
+        code_only: bool = True,
+    ) -> Path:
         return snapshot_github_repo(
             repo_url=repo_url.strip(),
             snapshots_dir=self.config.github_snapshots_dir,
             permission_controller=self.permissions,
             commit_sha=commit_sha.strip() if commit_sha and commit_sha.strip() else None,
+            code_only=code_only,
         )
+
+    def list_github_snapshots(self) -> list[dict[str, Any]]:
+        if not self.config.github_snapshots_dir.exists():
+            return []
+        snapshots: list[dict[str, Any]] = []
+        for entry in sorted(self.config.github_snapshots_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            meta_file = entry / "snapshot_meta.json"
+            if meta_file.exists():
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                meta["local_path"] = str(entry)
+                snapshots.append(meta)
+            else:
+                snapshots.append(
+                    {
+                        "repo_name": entry.name,
+                        "repo_url": "",
+                        "locked_commit_sha": "",
+                        "code_only": True,
+                        "kept_files": 0,
+                        "pruned_files": 0,
+                        "total_size_kb": 0.0,
+                        "local_path": str(entry),
+                    }
+                )
+        return snapshots
 
     def validate_and_enqueue_claim(self, paper_id: str, claim: ClaimRecord) -> ValidationOutcome:
         anchors_file = self.config.sources_dir / paper_id / "anchors.json"
