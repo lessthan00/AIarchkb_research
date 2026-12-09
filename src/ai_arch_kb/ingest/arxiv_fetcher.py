@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 import arxiv
 import httpx
+from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ai_arch_kb.ingest.html_parser import parse_paper_html
 from ai_arch_kb.permissions import PermissionController
@@ -82,9 +82,13 @@ def fetch_arxiv_html_paper(
 
     html_url = f"https://arxiv.org/html/{clean_id}"
     html_text = ""
-    last_err: Exception | None = None
-    for attempt in range(max_retries):
-        try:
+    for attempt in Retrying(
+        stop=stop_after_attempt(max_retries),
+        wait=wait_exponential(multiplier=backoff_seconds, min=backoff_seconds),
+        retry=retry_if_exception_type(httpx.HTTPError),
+        reraise=True,
+    ):
+        with attempt:
             resp = httpx.get(
                 html_url,
                 timeout=30.0,
@@ -93,13 +97,6 @@ def fetch_arxiv_html_paper(
             )
             resp.raise_for_status()
             html_text = resp.text
-            break
-        except httpx.HTTPError as exc:
-            last_err = exc
-            time.sleep(backoff_seconds * (2**attempt))
-
-    if not html_text:
-        raise RuntimeError(f"Failed to fetch HTML from {html_url}: {last_err}")
 
     github_urls = sorted(
         set(_GITHUB_URL_RE.findall(entry.summary or "") + _GITHUB_URL_RE.findall(html_text))

@@ -6,22 +6,15 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 
 def load_dotenv_file(env_path: Path | None = None) -> bool:
-    """Load key=value pairs from .env into os.environ without overwriting existing vars."""
+    """Load key=value pairs from .env using python-dotenv without overwriting existing vars."""
     target = env_path or (Path.cwd() / ".env")
     if not target.exists() or not target.is_file():
         return False
-    for raw_line in target.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-    return True
+    return bool(load_dotenv(dotenv_path=target, override=False))
 
 
 @dataclass(frozen=True)

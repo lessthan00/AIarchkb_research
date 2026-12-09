@@ -311,3 +311,16 @@ def cmd_ledger() -> None:
     _cfg, _perm, _store, ledger = _ctx()
     snap = ledger.get_snapshot()
     console.print_json(json.dumps(snap))
+
+
+@app.command("desktop")
+def cmd_desktop(
+    web: Annotated[
+        bool, typer.Option("--web", help="Open in browser instead of native WebView2 window")
+    ] = False,
+    port: Annotated[int, typer.Option("--port", help="Local UI port")] = 8765,
+) -> None:
+    """Launch the NiceGUI + pywebview desktop control panel."""
+    from ai_arch_kb.desktop.app import launch_desktop
+
+    launch_desktop(native=not web, port=port)

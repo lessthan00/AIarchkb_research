@@ -1,10 +1,11 @@
-"""HTML paper parser: boilerplate stripping, anchor indexing, Markdown export, anomaly detection."""
+"""HTML paper parser powered by BeautifulSoup + lxml + markdownify, with anchor & anomaly checks."""
 
 from __future__ import annotations
 
 import re
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, NavigableString, Tag
+from markdownify import markdownify as html_to_markdown
 
 from ai_arch_kb.schemas import Anchor, AnomalyWarning, ParsedPaper
 
@@ -17,14 +18,13 @@ def _clean_whitespace(text: str) -> str:
 
 
 def _has_unbalanced_inline_math(text: str) -> bool:
-    # Strip escaped \$ and display $$ first, then count remaining single $.
     without_display = text.replace("$$", "")
     dollars = _INLINE_DOLLAR_RE.findall(without_display)
     return len(dollars) % 2 == 1
 
 
 def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
-    """Parse paper HTML into clean Markdown, machine-readable anchors, and anomaly warnings."""
+    """Parse paper HTML into Markdown (via markdownify), anchor index, and anomaly warnings."""
     soup = BeautifulSoup(html, "lxml")
 
     title_tag = soup.find("title")
@@ -39,8 +39,6 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
 
     anchors: list[Anchor] = []
     warnings: list[AnomalyWarning] = []
-    md_lines: list[str] = [f"# {title}", ""]
-
     seen_ids: set[str] = set()
     defined_figure_nums: set[str] = set()
 
@@ -65,12 +63,6 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
         heading_text = _clean_whitespace(heading.get_text(" ", strip=True)) if heading else sec_id
         heading_level = int(heading.name[1]) if heading and len(heading.name) == 2 else 2
 
-        # Gather body text excluding the heading itself
-        body_paragraphs = [
-            _clean_whitespace(p.get_text(" ", strip=True))
-            for p in sec.find_all("p", recursive=False)
-            if _clean_whitespace(p.get_text(" ", strip=True))
-        ]
         sec_full_text = _clean_whitespace(sec.get_text(" ", strip=True))
         non_heading_text = sec_full_text.replace(heading_text, "", 1).strip()
 
@@ -84,9 +76,6 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
             )
         )
 
-        md_lines.append(f"{'#' * max(1, min(heading_level, 4))} {heading_text} {{#{sec_id}}}")
-        md_lines.append("")
-
         if not non_heading_text:
             warnings.append(
                 AnomalyWarning(
@@ -96,10 +85,9 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
                 )
             )
 
-        for p_text in body_paragraphs:
-            md_lines.append(p_text)
-            md_lines.append("")
-            if _has_unbalanced_inline_math(p_text):
+        for p_node in sec.find_all("p", recursive=False):
+            p_text = _clean_whitespace(p_node.get_text(" ", strip=True))
+            if p_text and _has_unbalanced_inline_math(p_text):
                 warnings.append(
                     AnomalyWarning(
                         code="BROKEN_FORMULA",
@@ -108,7 +96,6 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
                     )
                 )
 
-        # Extract MathML / LaTeX formulas
         for math_node in sec.find_all("math"):
             eq_idx += 1
             eq_id = _unique_id(str(math_node.get("id", "")), "eq", eq_idx)
@@ -122,10 +109,9 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
                     text=eq_text,
                 )
             )
-            md_lines.append(f"$$ {eq_text} $$  <!-- #{eq_id} -->")
-            md_lines.append("")
+            # Replace MathML with clean LaTeX block before markdownify conversion
+            math_node.replace_with(NavigableString(f"\n\n$$ {eq_text} $$\n\n"))
 
-        # Extract figures and captions
         for fig_node in sec.find_all("figure"):
             fig_idx += 1
             fig_id = _unique_id(str(fig_node.get("id", "")), "fig", fig_idx)
@@ -148,11 +134,12 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
                     text=caption_text,
                 )
             )
-            md_lines.append(f"> [{fig_id}] {caption_text}")
-            md_lines.append("")
 
-    # Check figure references across all text against defined figures
-    full_markdown = "\n".join(md_lines).strip() + "\n"
+    # Convert cleaned HTML body to Markdown using mature `markdownify` wheel
+    raw_md = html_to_markdown(str(root), heading_style="ATX")
+    cleaned_md = re.sub(r"\n{3,}", "\n\n", raw_md).strip()
+    full_markdown = f"# {title}\n\n{cleaned_md}\n"
+
     for m in _FIGURE_REF_RE.finditer(full_markdown):
         ref_num = m.group(1)
         if ref_num not in defined_figure_nums:
