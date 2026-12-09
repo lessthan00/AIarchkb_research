@@ -98,9 +98,10 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
             token = f"KBMATHTOKEN{eq_idx}END"
             if _is_display_math(math_node):
                 math_placeholders[token] = f"\n\n$$ {eq_text} $$\n\n"
+                math_node.replace_with(NavigableString(f" {token} "))
             else:
                 math_placeholders[token] = f"${eq_text}$"
-            math_node.replace_with(NavigableString(f" {token} "))
+                math_node.replace_with(NavigableString(token))
 
         def _restore_tokens(raw_text: str) -> str:
             out = raw_text

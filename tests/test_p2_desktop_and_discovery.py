@@ -318,10 +318,14 @@ def test_render_markdown_with_math_html_preserves_latex_delimiters() -> None:
         "Equation:\n\n"
         r"$$ \tau_{RC}\frac{dv(t)}{dt} = -v(t) + J(t) $$"
         "\n\n"
-        r"where $\tau_{RC} < \tau_{ref}$ and $V_{th}=1$."
+        "When the voltage reaches $V_{th}=1$,\n"
+        "the neuron fires a spike,\n"
+        r"and $\tau_{RC} < \tau_{ref}$."
     )
     rendered = render_markdown_with_math_html(md)
     assert r"$$ \tau_{RC}\frac{dv(t)}{dt} = -v(t) + J(t) $$" in rendered
     assert r"$\tau_{RC} &lt; \tau_{ref}$" in rendered
     assert r"$V_{th}=1$" in rendered
     assert "<em>" not in rendered
+    # Soft line wraps inside a single paragraph must NOT become <br> tags
+    assert "<br" not in rendered

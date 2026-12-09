@@ -75,7 +75,7 @@ def render_markdown_with_math_html(md_text: str) -> str:
     rendered = str(
         markdown2.markdown(
             protected,
-            extras=["fenced-code-blocks", "tables", "break-on-newline"],
+            extras=["fenced-code-blocks", "tables"],
         )
     )
     for key, val in placeholders.items():
