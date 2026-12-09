@@ -1,0 +1,32 @@
+# Python & virtual environments (dependencies MUST live in system/external venv)
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local env overrides
+.env
+.env.local
+
+# Runtime data & large assets (must live outside dev repo)
+runtime/
+data/
+checkpoints/
+*.lance/
+*.sqlite
+*.db
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
