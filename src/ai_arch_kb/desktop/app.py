@@ -729,11 +729,24 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             except Exception as exc:
                                 ui.notify(f"重解析失败: {exc}", type="negative")
 
+                        async def do_reparse_all() -> None:
+                            ui.notify("正在批量重解析全部已导入论文的公式与图片...", type="info")
+                            ok_cnt, errs = await run.io_bound(controller.reparse_all_papers)
+                            if paper_select.value:
+                                load_paper_viewer(str(paper_select.value))
+                            render_paper_cards()
+                            msg = f"批量重解析完成：成功 {ok_cnt} 篇，失败 {len(errs)} 篇"
+                            ui.notify(msg, type="positive" if not errs else "warning")
+
                         ui.button("复制整篇 Markdown", on_click=do_copy_full_md).props("dense flat")
                         ui.button(
-                            "重新解析 HTML 数学公式",
+                            "重新解析当前论文",
                             on_click=do_reparse_paper,
                         ).props("dense color=secondary")
+                        ui.button(
+                            "批量重解析全部论文",
+                            on_click=do_reparse_all,
+                        ).props("dense flat")
                     warnings_box = ui.column().classes("w-full gap-2 mt-2 kb-selectable")
 
                     with ui.expansion(

@@ -75,19 +75,17 @@ def parse_paper_html(html: str, paper_id: str, base_url: str = "") -> ParsedPape
     math_placeholders: dict[str, str] = {}
 
     def _is_display_math(math_node: Tag) -> bool:
-        if str(math_node.get("display", "")).lower() == "block":
+        display_attr = str(math_node.get("display", "")).lower()
+        if display_attr == "block":
             return True
         for parent in math_node.parents:
             if not isinstance(parent, Tag):
                 continue
             cls_attr = parent.get("class")
             classes = " ".join(cls_attr) if isinstance(cls_attr, list) else str(cls_attr or "")
-            if "ltx_equation" in classes or "equation" in classes:
+            if "ltx_equation" in classes or "ltx_eqn_table" in classes:
                 return True
-            if parent.name == "p":
-                return False
-        # Standalone <math> directly under <section> (not inside <p>) is display math
-        return math_node.parent is not None and math_node.parent.name in ("section", "div")
+        return False
 
     for sec_idx, sec in enumerate(sections, start=1):
         sec_id = _unique_id(str(sec.get("id", "")), "sec", sec_idx)

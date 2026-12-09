@@ -336,6 +336,18 @@ class DesktopController:
         )
         return parsed
 
+    def reparse_all_papers(self) -> tuple[int, dict[str, str]]:
+        """Re-parse all archived papers with the latest HTML/LaTeX/image parser."""
+        succeeded = 0
+        failed: dict[str, str] = {}
+        for pid in self.list_papers():
+            try:
+                self.reparse_paper(pid)
+                succeeded += 1
+            except Exception as exc:
+                failed[pid] = str(exc)
+        return succeeded, failed
+
     def get_paper_card(self, paper_id: str) -> dict[str, Any]:
         bundle = self.read_paper_bundle(paper_id)
         meta: dict[str, Any] = bundle["meta"]
