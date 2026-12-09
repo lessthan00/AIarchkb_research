@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -358,11 +359,82 @@ class DesktopController:
     def default_catalog_path(self) -> Path:
         return Path(__file__).resolve().parents[3] / "catalogs" / "ai_architecture_papers.csv"
 
+    def list_available_csv_files(self) -> list[Path]:
+        catalogs_dir = Path(__file__).resolve().parents[3] / "catalogs"
+        if not catalogs_dir.exists():
+            return []
+        return sorted(catalogs_dir.glob("*.csv"))
+
     def list_csv_categories(self, csv_path: Path) -> list[str]:
         if not csv_path.exists():
             return []
         rows = load_arxiv_csv(csv_path)
         return sorted({r.category for r in rows if r.category})
+
+    def preview_csv_papers(
+        self,
+        csv_path: Path,
+        category: str | None = None,
+        query: str = "",
+    ) -> list[dict[str, Any]]:
+        if not csv_path.exists():
+            return []
+        rows = load_arxiv_csv(csv_path, category=category)
+        needle = query.strip().lower()
+        existing = set(self.list_papers())
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            if needle:
+                haystack = (
+                    f"{row.arxiv_id} {row.title} {row.year} {row.category} "
+                    f"{' '.join(row.tags)} {row.notes}"
+                ).lower()
+                if needle not in haystack:
+                    continue
+            items.append(
+                {
+                    "arxiv_id": row.arxiv_id,
+                    "title": row.title,
+                    "year": row.year,
+                    "category": row.category,
+                    "priority": row.priority,
+                    "notes": row.notes,
+                    "already_imported": row.arxiv_id in existing,
+                }
+            )
+        return items
+
+    def ingest_selected_csv_ids(
+        self,
+        csv_path: Path,
+        selected_ids: list[str],
+        fetcher: Callable[[str], tuple[Path, ParsedPaper]] | None = None,
+    ) -> BatchIngestReport:
+        wanted = {aid.strip() for aid in selected_ids if aid.strip()}
+        if not wanted:
+            return BatchIngestReport(total_rows=0)
+        rows = [r for r in load_arxiv_csv(csv_path) if r.arxiv_id in wanted]
+        report = BatchIngestReport(total_rows=len(rows))
+        for row in rows:
+            cached_html = self.config.sources_dir / row.arxiv_id / "paper.html"
+            if cached_html.exists():
+                report.skipped_cached.append(row.arxiv_id)
+                continue
+            try:
+                if fetcher is not None:
+                    fetcher(row.arxiv_id)
+                else:
+                    fetch_arxiv_html_paper(
+                        arxiv_id=row.arxiv_id,
+                        sources_dir=self.config.sources_dir,
+                        permission_controller=self.permissions,
+                        extra_github_url=row.github_url,
+                        source_priority=row.priority,
+                    )
+                report.succeeded.append(row.arxiv_id)
+            except Exception as exc:
+                report.failed[row.arxiv_id] = str(exc)
+        return report
 
     def ingest_csv(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -223,27 +224,194 @@ def build_desktop_ui(controller: DesktopController) -> None:
                         )
 
                 with ui.card().classes("w-full mt-4"):
-                    ui.label(
-                        "批量 CSV 导入 arXiv 论文（内置 2017–2025 精选目录，自动跳过已缓存）"
-                    ).classes("font-semibold")
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("批量 CSV 导入 arXiv 论文（可视化选择 + 自动跳过已缓存）").classes(
+                            "font-semibold"
+                        )
+                        with ui.row().classes("gap-2"):
+
+                            def open_sources_folder() -> None:
+                                folder = controller.config.sources_dir
+                                folder.mkdir(parents=True, exist_ok=True)
+                                if hasattr(os, "startfile"):
+                                    os.startfile(str(folder))
+
+                            def open_catalog_folder() -> None:
+                                folder = controller.default_catalog_path().parent
+                                folder.mkdir(parents=True, exist_ok=True)
+                                if hasattr(os, "startfile"):
+                                    os.startfile(str(folder))
+
+                            ui.button(
+                                "打开论文落盘目录 ↗",
+                                on_click=open_sources_folder,
+                            ).props("dense flat")
+                            ui.button(
+                                "打开 CSV 目录 ↗",
+                                on_click=open_catalog_folder,
+                            ).props("dense flat")
+
+                    ui.label(f"论文落盘位置（只读底盘）：{controller.config.sources_dir}").classes(
+                        "text-xs text-emerald-300"
+                    )
+
                     default_csv = controller.default_catalog_path()
+                    available_csvs = [str(p) for p in controller.list_available_csv_files()]
+                    selected_csv_ids: set[str] = set()
+
                     with ui.row().classes("w-full items-center gap-3"):
+                        csv_preset_in = ui.select(
+                            options=available_csvs or [str(default_csv)],
+                            value=str(default_csv) if default_csv.exists() else None,
+                            label="选择内置 CSV 目录",
+                        ).classes("w-72")
                         csv_path_in = ui.input(
-                            "CSV 文件路径",
+                            "或输入自定义 CSV 完整路径",
                             value=str(default_csv) if default_csv.exists() else "",
                         ).classes("flex-1")
+
+                    with ui.row().classes("w-full items-center gap-3"):
                         csv_cat_in = ui.select(
                             options=["全部"] + controller.list_csv_categories(default_csv),
                             value="全部",
                             label="按方向筛选",
                         ).classes("w-48")
+                        csv_kw_in = ui.input("按 ID / 标题 / 备注筛选 CSV 论文").classes("flex-1")
                         csv_limit_in = ui.number(
-                            "单批上限（0 不限）",
+                            "批量上限（0 不限）",
                             value=5,
                             min=0,
                             step=1,
-                        ).classes("w-40")
+                        ).classes("w-36")
+
+                    csv_preview_count = ui.label("").classes("text-xs text-slate-400")
+                    csv_preview_box = ui.column().classes(
+                        "w-full max-h-60 overflow-y-auto bg-slate-900/80 p-2 rounded gap-1"
+                    )
                     csv_status_label = ui.label("").classes("text-xs text-slate-300")
+
+                    def render_csv_preview() -> None:
+                        csv_preview_box.clear()
+                        target = Path(csv_path_in.value.strip()) if csv_path_in.value else None
+                        if target is None or not target.exists():
+                            csv_preview_count.text = "CSV 文件不存在，请检查路径。"
+                            return
+                        cat_val = csv_cat_in.value
+                        cat = None if cat_val in (None, "", "全部") else str(cat_val)
+                        kw = str(csv_kw_in.value or "")
+                        rows = controller.preview_csv_papers(target, category=cat, query=kw)
+                        imported_cnt = sum(1 for r in rows if r["already_imported"])
+                        csv_preview_count.text = (
+                            f"匹配 CSV 论文 {len(rows)} 篇（已导入 {imported_cnt} 篇 | "
+                            f"已勾选 {len(selected_csv_ids)} 篇）"
+                        )
+                        with csv_preview_box:
+                            if not rows:
+                                ui.label("当前筛选条件下无 CSV 论文。").classes(
+                                    "text-xs text-slate-400"
+                                )
+                                return
+                            for r in rows[:60]:
+                                aid = str(r["arxiv_id"])
+                                imported = bool(r["already_imported"])
+                                with ui.row().classes("w-full items-center gap-2"):
+
+                                    def _toggle(
+                                        e: Any,
+                                        target_aid: str = aid,
+                                    ) -> None:
+                                        if e.value:
+                                            selected_csv_ids.add(target_aid)
+                                        else:
+                                            selected_csv_ids.discard(target_aid)
+                                        csv_preview_count.text = (
+                                            f"匹配 CSV 论文 {len(rows)} 篇"
+                                            f"（已导入 {imported_cnt} 篇 | "
+                                            f"已勾选 {len(selected_csv_ids)} 篇）"
+                                        )
+
+                                    ui.checkbox(
+                                        value=aid in selected_csv_ids,
+                                        on_change=_toggle,
+                                    ).props("dense")
+                                    ui.badge(aid, color="primary").props("outline")
+                                    if imported:
+                                        ui.badge("已导入", color="positive")
+                                    else:
+                                        ui.badge("未导入", color="grey").props("outline")
+                                    ui.label(
+                                        f"[{r['category']}] ({r['year']}) {r['title']}"
+                                    ).classes("text-xs text-slate-200")
+                            if len(rows) > 60:
+                                ui.label(
+                                    f"仅预览前 60 条（共 {len(rows)} 条），"
+                                    "请通过方向或关键词缩小范围。"
+                                ).classes("text-xs text-amber-300")
+
+                    def on_csv_preset_change(e: Any) -> None:
+                        if e.value:
+                            csv_path_in.value = str(e.value)
+                            target = Path(str(e.value))
+                            csv_cat_in.options = ["全部"] + controller.list_csv_categories(target)
+                            csv_cat_in.value = "全部"
+                            csv_cat_in.update()
+                            selected_csv_ids.clear()
+                            render_csv_preview()
+
+                    csv_preset_in.on_value_change(on_csv_preset_change)
+                    csv_cat_in.on_value_change(lambda _e: render_csv_preview())
+                    csv_kw_in.on_value_change(lambda _e: render_csv_preview())
+                    render_csv_preview()
+
+                    def select_visible_unimported() -> None:
+                        target = Path(csv_path_in.value.strip())
+                        cat_val = csv_cat_in.value
+                        cat = None if cat_val in (None, "", "全部") else str(cat_val)
+                        rows = controller.preview_csv_papers(
+                            target, category=cat, query=str(csv_kw_in.value or "")
+                        )
+                        for r in rows[:60]:
+                            if not r["already_imported"]:
+                                selected_csv_ids.add(str(r["arxiv_id"]))
+                        render_csv_preview()
+
+                    def clear_selected_csv() -> None:
+                        selected_csv_ids.clear()
+                        render_csv_preview()
+
+                    async def do_ingest_selected_csv() -> None:
+                        target = Path(csv_path_in.value.strip())
+                        if not target.exists():
+                            ui.notify(f"CSV 文件不存在: {target}", type="negative")
+                            return
+                        if not selected_csv_ids:
+                            ui.notify("请先在上方列表中勾选要导入的论文。", type="warning")
+                            return
+                        ids_to_import = sorted(selected_csv_ids)
+                        csv_status_label.text = (
+                            f"正在导入已勾选的 {len(ids_to_import)} 篇论文（含 ar5iv 回退）..."
+                        )
+                        try:
+                            report = await run.io_bound(
+                                controller.ingest_selected_csv_ids,
+                                target,
+                                ids_to_import,
+                            )
+                            summary = (
+                                f"勾选导入完成：总计 {report.total_rows} | "
+                                f"新拉取 {len(report.succeeded)} | "
+                                f"缓存跳过 {len(report.skipped_cached)} | "
+                                f"失败 {len(report.failed)}"
+                            )
+                            csv_status_label.text = summary
+                            selected_csv_ids.difference_update(report.succeeded)
+                            ui.notify(summary, type="positive")
+                            render_csv_preview()
+                            refresh_paper_selector()
+                            refresh_header()
+                        except Exception as exc:
+                            csv_status_label.text = f"勾选导入出错: {exc}"
+                            ui.notify(f"勾选导入失败: {exc}", type="negative")
 
                     async def do_ingest_csv() -> None:
                         target = Path(csv_path_in.value.strip())
@@ -270,13 +438,24 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             )
                             csv_status_label.text = summary
                             ui.notify(summary, type="positive")
+                            render_csv_preview()
                             refresh_paper_selector()
                             refresh_header()
                         except Exception as exc:
                             csv_status_label.text = f"批量导入出错: {exc}"
                             ui.notify(f"批量导入失败: {exc}", type="negative")
 
-                    ui.button("开始批量 CSV 导入", on_click=do_ingest_csv).props("color=positive")
+                    with ui.row().classes("items-center gap-2 mt-2"):
+                        ui.button("全选当前未导入", on_click=select_visible_unimported).props(
+                            "dense flat"
+                        )
+                        ui.button("清空勾选", on_click=clear_selected_csv).props("dense flat")
+                        ui.button("导入已勾选论文", on_click=do_ingest_selected_csv).props(
+                            "color=primary"
+                        )
+                        ui.button("按分类与上限批量导入", on_click=do_ingest_csv).props(
+                            "color=positive"
+                        )
 
                 with ui.card().classes("w-full mt-4"):
                     ui.label(

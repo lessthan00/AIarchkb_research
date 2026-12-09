@@ -208,3 +208,59 @@ def test_paper_first_paragraph_extraction_translation_and_rich_desktop_card(
     assert len(ctrl.list_paper_cards(review_filter="ok")) == 0
     assert len(ctrl.list_paper_cards(intro_filter="translated")) == 1
     assert len(ctrl.list_paper_cards(intro_filter="untranslated")) == 0
+
+
+def test_csv_preview_and_selective_ingest(
+    temp_runtime: Path,
+    temp_external_store: Path,
+    sample_html: str,
+    tmp_path: Path,
+) -> None:
+    cfg = SystemConfig(
+        runtime_root=temp_runtime,
+        external_store_root=temp_external_store,
+        max_cpu_threads=4,
+    )
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+
+    csv_file = tmp_path / "custom.csv"
+    csv_file.write_text(
+        "arxiv_id,title,year,category,tags,github_url,priority,notes\n"
+        "2502.00001,FlashMLA Paper,2025,Attention,mla,,1,MLA note\n"
+        "2502.00002,MoE Routing Paper,2025,MoE,moe,,2,MoE note\n",
+        encoding="utf-8",
+    )
+
+    # Preview all & filter by category/query
+    all_rows = ctrl.preview_csv_papers(csv_file)
+    assert len(all_rows) == 2
+    assert all(not r["already_imported"] for r in all_rows)
+
+    attn_rows = ctrl.preview_csv_papers(csv_file, category="Attention")
+    assert [r["arxiv_id"] for r in attn_rows] == ["2502.00001"]
+
+    moe_rows = ctrl.preview_csv_papers(csv_file, query="Routing")
+    assert [r["arxiv_id"] for r in moe_rows] == ["2502.00002"]
+
+    # Selective ingest of only 2502.00001
+    from ai_arch_kb.ingest.arxiv_fetcher import save_source_bundle
+
+    report = ctrl.ingest_selected_csv_ids(
+        csv_path=csv_file,
+        selected_ids=["2502.00001"],
+        fetcher=lambda aid: save_source_bundle(
+            sources_dir=ctrl.config.sources_dir,
+            permission_controller=ctrl.permissions,
+            paper_id=aid,
+            html=sample_html,
+        ),
+    )
+    assert report.succeeded == ["2502.00001"]
+    assert (ctrl.config.sources_dir / "2502.00001" / "paper.html").exists()
+    assert not (ctrl.config.sources_dir / "2502.00002").exists()
+
+    # Preview now marks 2502.00001 as already_imported
+    refreshed = {r["arxiv_id"]: r for r in ctrl.preview_csv_papers(csv_file)}
+    assert refreshed["2502.00001"]["already_imported"] is True
+    assert refreshed["2502.00002"]["already_imported"] is False
