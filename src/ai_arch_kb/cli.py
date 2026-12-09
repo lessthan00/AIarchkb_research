@@ -14,6 +14,7 @@ from rich.table import Table
 from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
 from ai_arch_kb.ingest.arxiv_fetcher import (
     fetch_arxiv_html_paper,
+    ingest_arxiv_csv,
     save_source_bundle,
     snapshot_github_repo,
 )
@@ -143,6 +144,32 @@ def cmd_ingest_arxiv(
     )
     console.print(f"[green]Fetched & archived arXiv paper:[/green] {bundle_dir}")
     console.print(f"Anchors: {len(parsed.anchors)} | Warnings: {len(parsed.warnings)}")
+
+
+@app.command("ingest-csv")
+def cmd_ingest_csv(
+    csv_path: Annotated[Path, typer.Argument(help="Path to CSV with arxiv_id column")],
+    category: Annotated[str | None, typer.Option("--category", help="Filter by category")] = None,
+    limit: Annotated[int | None, typer.Option("--limit", help="Max rows to ingest")] = None,
+    delay: Annotated[float, typer.Option("--delay", help="Seconds between requests")] = 1.5,
+) -> None:
+    """Batch-ingest arXiv HTML papers from a CSV catalog (auto-skips cached papers)."""
+    cfg, perm, _store, _ledger = _ctx()
+    report = ingest_arxiv_csv(
+        csv_path=csv_path,
+        sources_dir=cfg.sources_dir,
+        permission_controller=perm,
+        category=category,
+        limit=limit,
+        delay_seconds=delay,
+    )
+    console.print(
+        f"[green]Batch complete:[/green] total={report.total_rows} | "
+        f"succeeded={len(report.succeeded)} | cached={len(report.skipped_cached)} | "
+        f"failed={len(report.failed)}"
+    )
+    for aid, err in report.failed.items():
+        console.print(f"  [red]FAILED {aid}:[/red] {err}")
 
 
 @app.command("snapshot-repo")

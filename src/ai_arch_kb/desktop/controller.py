@@ -9,7 +9,10 @@ from typing import Any
 
 from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
 from ai_arch_kb.ingest.arxiv_fetcher import (
+    BatchIngestReport,
     fetch_arxiv_html_paper,
+    ingest_arxiv_csv,
+    load_arxiv_csv,
     save_source_bundle,
     snapshot_github_repo,
 )
@@ -137,6 +140,29 @@ class DesktopController:
             permission_controller=self.permissions,
         )
         return parsed
+
+    def default_catalog_path(self) -> Path:
+        return Path(__file__).resolve().parents[3] / "catalogs" / "ai_architecture_papers.csv"
+
+    def list_csv_categories(self, csv_path: Path) -> list[str]:
+        if not csv_path.exists():
+            return []
+        rows = load_arxiv_csv(csv_path)
+        return sorted({r.category for r in rows if r.category})
+
+    def ingest_csv(
+        self,
+        csv_path: Path,
+        category: str | None = None,
+        limit: int | None = None,
+    ) -> BatchIngestReport:
+        return ingest_arxiv_csv(
+            csv_path=csv_path,
+            sources_dir=self.config.sources_dir,
+            permission_controller=self.permissions,
+            category=category,
+            limit=limit,
+        )
 
     def snapshot_repo(self, repo_url: str, commit_sha: str | None = None) -> Path:
         return snapshot_github_repo(

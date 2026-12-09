@@ -1,0 +1,75 @@
+arxiv_id,title,year,category,tags,github_url,priority,notes
+1706.03762,Attention Is All You Need,2017,Attention,transformer;mha;foundational,,1,现代 Transformer 奠基论文（缩放点积与多头注意力）
+1911.02150,Fast Transformer Decoding: One Write-Head is All You Need (MQA),2019,Attention,mqa;kv-cache;decoding,,1,Multi-Query Attention 显著降低解码期 KV Cache 带宽瓶颈
+2006.16236,Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention,2020,Attention,linear-attention;kernel;rnn,,2,核函数线性注意力与 RNN 递推等价性经典工作
+2205.14135,FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,2022,Attention,flashattention;io-aware;tiling,https://github.com/Dao-AILab/flash-attention,1,IO 感知分块精确注意力与在线 Softmax 奠基工作
+2305.13245,GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints,2023,Attention,gqa;kv-cache;llama,,1,Grouped-Query Attention 成为现代 LLM 标配 KV 压缩方案
+2307.08691,FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning,2023,Attention,flashattention;parallelism,https://github.com/Dao-AILab/flash-attention,1,改进序列维并行与 Warp 切分，大幅提升 GPU 利用率
+2309.06180,Efficient Memory Management for Large Language Model Serving with PagedAttention,2023,Attention,pagedattention;vllm;serving,https://github.com/vllm-project/vllm,1,vLLM 核心：分页式 KV Cache 管理消除显存碎片
+2309.17453,Efficient Streaming Language Models with Attention Sinks (StreamingLLM),2023,Attention,attention-sink;streaming;long-context,https://github.com/mit-han-lab/streaming-llm,2,揭示 Attention Sink 现象并实现无限长度流式推理
+2310.01889,Ring Attention with Blockwise Transformers for Near-Infinite Context,2023,Attention,ring-attention;context-parallelism,,2,块级通信与计算重叠实现超长上下文多卡并行
+2312.06635,Gated Linear Attention Transformers with Hardware-Efficient Training (GLA),2023,Attention,gla;linear-attention;hardware-efficient,https://github.com/fla-org/flash-linear-attention,2,数据依赖门控线性注意力与硬件高效分块训练
+2405.04434,DeepSeek-V2: A Strong Economical and Efficient Mixture-of-Experts Language Model,2024,Attention,mla;deepseek;kv-cache;moe,https://github.com/deepseek-ai/DeepSeek-V2,1,提出 Multi-Head Latent Attention (MLA) 与 Decoupled RoPE，KV Cache 压缩 93.3%
+2407.08608,FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision,2024,Attention,flashattention;hopper;fp8,https://github.com/Dao-AILab/flash-attention,1,异步流水线与 FP8 低精度精确注意力（Hopper 架构）
+2502.11089,Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention (NSA),2025,Attention,nsa;sparse-attention;deepseek,,1,原生可训练硬件对齐稀疏注意力（压缩/选择/滑窗三分支）
+2104.09864,RoFormer: Enhanced Transformer with Rotary Position Embedding (RoPE),2021,Positional_Encoding,rope;positional-encoding,,1,旋转位置编码 RoPE，现代大模型绝对主流相对位置编码
+2108.12409,Train Short Test Long: Attention with Linear Biases Enables Input Length Extrapolation (ALiBi),2021,Positional_Encoding,alibi;extrapolation,,2,线性偏置位置编码，极简零参数长度外推方案
+2306.15595,Extending Context Window of Large Language Models via Positional Interpolation,2023,Positional_Encoding,pi;rope;long-context,,2,位置插值法低成本扩展 RoPE 上下文窗口
+2309.00071,YaRN: Efficient Context Window Extension of Large Language Models,2023,Positional_Encoding,yarn;rope;ntk;long-context,https://github.com/jquesnelle/yarn,1,分频段 NTK 插值 + 注意力温度缩放，主流 RoPE 扩展方案
+2402.13753,LongRoPE: Extending LLM Context Window Beyond 2 Million Tokens,2024,Positional_Encoding,longrope;rope;long-context,,2,进化搜索非均匀重缩放因子，实现超长上下文外推
+2006.16668,GShard: Scaling Giant Models with Conditional Computation and Automatic Sharding,2020,MoE,moe;gshard;sharding,,2,超大规模 MoE 条件计算与自动分片奠基工作
+2101.03961,Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity,2021,MoE,moe;switch;top1-routing,,1,Top-1 简化路由与辅助负载均衡损失，推动 MoE 工程落地
+2202.09368,Mixture-of-Experts with Expert Choice Routing,2022,MoE,moe;expert-choice;routing,,2,由专家反向选择 Token 的路由机制，天然负载均衡
+2211.15841,MegaBlocks: Efficient Sparse Training with Mixture-of-Experts,2022,MoE,moe;block-sparse;kernels,https://github.com/databricks/megablocks,2,块稀疏矩阵乘消除 MoE Token 丢弃与填充浪费
+2401.04088,Mixtral of Experts,2024,MoE,moe;mixtral;sparse,https://github.com/mistralai/mistral-src,1,8x7B 开源稀疏 MoE 里程碑，验证小激活参数媲美大模型
+2401.06066,DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models,2024,MoE,moe;fine-grained;shared-expert,https://github.com/deepseek-ai/DeepSeek-MoE,1,细粒度专家切分 + 共享专家隔离机制
+2408.15664,Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts,2024,MoE,moe;load-balancing;deepseek,,1,无辅助损失动态偏置负载均衡，解决性能与均衡冲突
+2409.02060,OLMoE: Open Mixture-of-Experts Language Models,2024,MoE,moe;open-source;ablation,https://github.com/allenai/OLMoE,2,全开源 MoE 架构消融实验宝库（含路由/初始化/超参对比）
+2412.19437,DeepSeek-V3 Technical Report,2024,MoE,deepseek;moe;mla;fp8;mtp,https://github.com/deepseek-ai/DeepSeek-V3,1,MLA + 无辅助损失 MoE + MTP + FP8 混合精度训练工程集大成
+2111.00396,Efficiently Modeling Long Sequences with Structured State Spaces (S4),2021,SSM_Hybrid,ssm;s4;hippo;long-sequence,,2,结构化状态空间模型 S4，现代 SSM 路线源头
+2302.10866,Hyena Hierarchy: Towards Larger Convolutional Language Models,2023,SSM_Hybrid,hyena;long-conv;subquadratic,,2,隐式长卷积 + 数据控门控，亚二次复杂度架构代表
+2305.13048,RWKV: Reinventing RNNs for the Transformer Era,2023,SSM_Hybrid,rwkv;rnn;linear-time,https://github.com/BlinkDL/RWKV-LM,2,可并行训练、常数显存推理的现代 RNN 架构
+2307.08621,Retentive Network: A Successor to Transformer for Large Language Models (RetNet),2023,SSM_Hybrid,retnet;retention;parallel-recurrent,,2,同时支持并行、递推与分块三种计算范式的 Retention 架构
+2312.00752,Mamba: Linear-Time Sequence Modeling with Selective State Spaces,2023,SSM_Hybrid,mamba;ssm;selective-scan,https://github.com/state-spaces/mamba,1,输入依赖选择性状态空间 + 硬件感知并行扫描
+2402.19427,Griffin: Mixing Gated Linear Recurrences with Local Attention for Efficient Language Models,2024,SSM_Hybrid,griffin;hawk;hybrid;recurrence,,2,门控线性递推 + 局部滑窗注意力混合架构（DeepMind）
+2403.19887,Jamba: A Hybrid Transformer-Mamba Language Model,2024,SSM_Hybrid,jamba;hybrid;mamba;moe,,2,Transformer + Mamba + MoE 混合架构大规模验证
+2405.04517,xLSTM: Extended Long Short-Term Memory,2024,SSM_Hybrid,xlstm;mlstm;slstm;rnn,https://github.com/NX-AI/xlstm,2,指数门控与矩阵记忆扩展经典 LSTM
+2405.21060,Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality (Mamba-2),2024,SSM_Hybrid,mamba2;ssd;ssm;duality,https://github.com/state-spaces/mamba,1,提出状态空间对偶理论 SSD，统一 SSM 与结构化注意力
+2501.00663,Titans: Learning to Memorize at Test Time,2025,SSM_Hybrid,titans;test-time-memory;neural-memory,,2,测试时神经长期记忆模块，探索超越固定 KV 窗口的记忆架构
+1910.07467,Root Mean Square Layer Normalization (RMSNorm),2019,Norm_Activation_Stability,rmsnorm;normalization,,1,去掉均值中心化的轻量归一化，成为现代 LLM 标配
+2002.04745,On Layer Normalization in the Transformer Architecture (Pre-LN vs Post-LN),2020,Norm_Activation_Stability,pre-ln;post-ln;stability,,1,系统分析 Pre-LN 与 Post-LN 梯度流差异，确立 Pre-LN 标准
+2002.05202,GLU Variants Improve Transformer (SwiGLU),2020,Norm_Activation_Stability,swiglu;glu;ffn,,1,SwiGLU 门控前馈网络，现代 LLM FFN 默认组件
+2203.00555,DeepNet: Scaling Transformers to 1000 Layers (DeepNorm),2022,Norm_Activation_Stability,deepnorm;depth-scaling;stability,,2,理论分析千层 Transformer 残差缩放与初始化稳定性
+2203.03466,Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer (muP),2022,Norm_Activation_Stability,mup;hyperparameter-transfer;scaling,https://github.com/microsoft/mup,1,最大更新参数化 muP：小模型调参零样本迁移到大模型（单机 CPU 小实验极有价值）
+2302.05442,Scaling Vision Transformers to 22 Billion Parameters (QK-Norm),2023,Norm_Activation_Stability,qk-norm;stability;attention-logits,,2,提出 QK-Norm 抑制注意力 Logits 爆炸，广泛用于 LLM/DiT 稳定训练
+2409.19606,Hyper-Connections,2024,Norm_Activation_Stability,hyper-connections;residual;topology,,2,广义残差连接拓扑替代传统单流残差，打破表征瓶颈
+1711.05101,Decoupled Weight Decay Regularization (AdamW),2017,Scaling_Training,adamw;optimizer;weight-decay,,1,解耦权重衰减优化器，深度学习训练基石
+2001.08361,Scaling Laws for Neural Language Models (Kaplan),2020,Scaling_Training,scaling-laws;compute;power-law,,1,神经语言模型参数量/数据量/算力幂律缩放规律奠基工作
+2106.09685,LoRA: Low-Rank Adaptation of Large Language Models,2021,Scaling_Training,lora;peft;low-rank,https://github.com/microsoft/LoRA,1,低秩适配微调奠基论文
+2203.15556,Training Compute-Optimal Large Language Models (Chinchilla),2022,Scaling_Training,chinchilla;scaling-laws;compute-optimal,,1,修正计算最优配比（Token 数与参数量等比例扩展）
+2302.06675,Symbolic Discovery of Optimization Algorithms (Lion),2023,Scaling_Training,lion;optimizer;memory-efficient,,2,符号搜索发现的符号动量优化器，省显存
+2302.13971,LLaMA: Open and Efficient Foundation Language Models,2023,Scaling_Training,llama;rms-norm;swiglu;rope,,1,确立现代开源 Decoder-Only 黄金组合（Pre-RMSNorm + SwiGLU + RoPE）
+2305.14314,QLoRA: Efficient Finetuning of Quantized LLMs,2023,Scaling_Training,qlora;nf4;quantization;peft,https://github.com/artidoro/qlora,1,NF4 量化 + 双重量化 + 分页优化器单卡微调大模型
+2305.14342,Sophia: A Scalable Stochastic Second-order Optimizer for Language Model Pre-training,2023,Scaling_Training,sophia;second-order;optimizer,https://github.com/Liuhong99/Sophia,2,轻量对角 Hessian 二阶优化器，加速预训练收敛
+2307.09288,Llama 2: Open Foundation and Fine-Tuned Chat Models,2023,Scaling_Training,llama2;gqa;rlhf,,2,引入 GQA 与长上下文预训练/对齐实践细节
+2310.18313,FP8-LM: Training FP8 Large Language Models,2023,Scaling_Training,fp8;mixed-precision;training,,2,端到端 FP8 低精度分布式大模型训练框架
+2402.00838,OLMo: Accelerating the Science of Language Models,2024,Scaling_Training,olmo;open-training;reproducibility,https://github.com/allenai/OLMo,2,完全开放数据/代码/权重/训练日志的科研基线体系
+2402.09353,DoRA: Weight-Decomposed Low-Rank Adaptation,2024,Scaling_Training,dora;lora;weight-decomposition,https://github.com/NVlabs/DoRA,2,将权重分解为幅值与方向，显著改进 LoRA 表达力
+2402.17764,The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits (BitNet b1.58),2024,Scaling_Training,bitnet;ternary;1.58bit;cpu-friendly,,1,三值权重 {-1,0,1} 架构，纯 CPU 推理极度友好
+2407.21783,The Llama 3 Herd of Models,2024,Scaling_Training,llama3;scaling;architecture;infra,,1,405B 稠密架构与数据/并行/长上下文/多模态工程全貌
+2412.15115,Qwen2.5 Technical Report,2024,Scaling_Training,qwen;architecture;scaling,,2,主流开源模型家族架构、词表与后训练技术总结
+2211.17192,Fast Inference from Transformers via Speculative Decoding,2022,Inference_Reasoning,speculative-decoding;inference;exact,,1,无损推测解码奠基工作（小草稿模型 + 大模型并行验证）
+2305.18290,Direct Preference Optimization: Your Language Model is Secretly a Reward Model (DPO),2023,Inference_Reasoning,dpo;alignment;post-training,,1,去掉显式奖励模型的直接偏好优化，简化对齐流程
+2401.10774,Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads,2024,Inference_Reasoning,medusa;speculative;multi-head,https://github.com/FasterDecoding/Medusa,2,多预测头树状注意力自推测解码，无需独立草稿模型
+2401.15077,EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty,2024,Inference_Reasoning,eagle;speculative;feature-level,https://github.com/SafeAILab/EAGLE,2,特征层自回归推测采样，显著提高草稿接受率
+2402.03300,DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models (GRPO),2024,Inference_Reasoning,grpo;rl;reasoning,https://github.com/deepseek-ai/DeepSeek-Math,1,提出 Group Relative Policy Optimization (GRPO)，省去 Critic 模型显存
+2404.19737,Better & Faster Large Language Models via Multi-token Prediction (MTP),2024,Inference_Reasoning,mtp;multi-token;pretraining,,1,多 Token 预测目标同时提升表征质量与自推测解码速度
+2408.03314,Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters,2024,Inference_Reasoning,test-time-compute;search;verifier,,1,系统论证测试时算力缩放规律（DeepMind）
+2501.12948,DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning,2025,Inference_Reasoning,deepseek-r1;rl;grpo;reasoning,https://github.com/deepseek-ai/DeepSeek-R1,1,纯强化学习激发长思维链涌现与蒸馏小模型范式
+2010.11929,An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale (ViT),2020,Multimodal_Diffusion,vit;vision;patch-embedding,,1,Vision Transformer 奠基论文，统一视觉与语言骨干
+2103.00020,Learning Transferable Visual Models From Natural Language Supervision (CLIP),2021,Multimodal_Diffusion,clip;contrastive;multimodal,https://github.com/openai/CLIP,1,图文对比学习奠基工作，多模态编码器基石
+2212.09748,Scalable Diffusion Models with Transformers (DiT),2022,Multimodal_Diffusion,dit;diffusion;adaln-zero,https://github.com/facebookresearch/DiT,1,用 Transformer + adaLN-Zero 替代 U-Net，现代视频/图像生成骨干
+2303.15343,Sigmoid Loss for Language Image Pre-Training (SigLIP),2023,Multimodal_Diffusion,siglip;vision-encoder;sigmoid-loss,,2,成对 Sigmoid 损失解耦 Batch Size，主流 VLM 视觉编码器
+2304.08485,Visual Instruction Tuning (LLaVA),2023,Multimodal_Diffusion,llava;vlm;projector,https://github.com/haotian-liu/LLaVA,2,极简线性/MLP 投影器连接视觉编码器与 LLM 的多模态范式
+2307.06304,Patch n' Pack: NaViT a Vision Transformer for any Aspect Ratio and Resolution,2023,Multimodal_Diffusion,navit;dynamic-resolution;vit,,2,动态原生分辨率与任意长宽比打包，Qwen-VL 等现代 VLM 核心
+2403.03206,Scaling Rectified Flow Transformers for High-Resolution Image Synthesis (SD3 / MMDiT),2024,Multimodal_Diffusion,mmdit;rectified-flow;diffusion,,2,多模态双流 DiT（MMDiT）+ Rectified Flow 架构代表

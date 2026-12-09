@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from nicegui import ui
+from nicegui import run, ui
 
 from ai_arch_kb.desktop.controller import DesktopController
 
@@ -132,6 +132,62 @@ def build_desktop_ui(controller: DesktopController) -> None:
                         ui.button("导入本地 HTML", on_click=do_ingest_local).props(
                             "color=secondary"
                         )
+
+                with ui.card().classes("w-full mt-4"):
+                    ui.label(
+                        "批量 CSV 导入 arXiv 论文（内置 2017–2025 精选目录，自动跳过已缓存）"
+                    ).classes("font-semibold")
+                    default_csv = controller.default_catalog_path()
+                    with ui.row().classes("w-full items-center gap-3"):
+                        csv_path_in = ui.input(
+                            "CSV 文件路径",
+                            value=str(default_csv) if default_csv.exists() else "",
+                        ).classes("flex-1")
+                        csv_cat_in = ui.select(
+                            options=["全部"] + controller.list_csv_categories(default_csv),
+                            value="全部",
+                            label="按方向筛选",
+                        ).classes("w-48")
+                        csv_limit_in = ui.number(
+                            "单批上限（0 不限）",
+                            value=5,
+                            min=0,
+                            step=1,
+                        ).classes("w-40")
+                    csv_status_label = ui.label("").classes("text-xs text-slate-300")
+
+                    async def do_ingest_csv() -> None:
+                        target = Path(csv_path_in.value.strip())
+                        if not target.exists():
+                            ui.notify(f"CSV 文件不存在: {target}", type="negative")
+                            return
+                        cat_val = csv_cat_in.value
+                        cat = None if cat_val in (None, "", "全部") else str(cat_val)
+                        lim_val = int(csv_limit_in.value or 0)
+                        lim = lim_val if lim_val > 0 else None
+                        csv_status_label.text = "正在后台批量拉取（含 ar5iv 回退与限速保护）..."
+                        try:
+                            report = await run.io_bound(
+                                controller.ingest_csv,
+                                target,
+                                cat,
+                                lim,
+                            )
+                            summary = (
+                                f"完成：总计 {report.total_rows} | "
+                                f"新拉取 {len(report.succeeded)} | "
+                                f"缓存跳过 {len(report.skipped_cached)} | "
+                                f"失败 {len(report.failed)}"
+                            )
+                            csv_status_label.text = summary
+                            ui.notify(summary, type="positive")
+                            refresh_paper_selector()
+                            refresh_header()
+                        except Exception as exc:
+                            csv_status_label.text = f"批量导入出错: {exc}"
+                            ui.notify(f"批量导入失败: {exc}", type="negative")
+
+                    ui.button("开始批量 CSV 导入", on_click=do_ingest_csv).props("color=positive")
 
                 with ui.card().classes("w-full mt-4"):
                     ui.label("双源本对照阅读器（Markdown + 锚点预警）").classes("font-semibold")
