@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +87,7 @@ class DesktopController:
         self.review_queue = ReviewQueue(self.config.review_queue_path)
         self.validator = ClaimValidator()
         self.summary_cache = PaperSummaryCache(self.config.staging_dir / "paper_summaries.json")
+        self.paper_reviews_path = self.config.staging_dir / "paper_reviews.json"
         self.workspace = WorkspaceManager(
             workspace_root=self.config.workspace_root,
             external_store_root=self.config.external_store_root,
@@ -182,6 +185,132 @@ class DesktopController:
             "warnings": warnings,
         }
 
+    def _load_paper_reviews(self) -> dict[str, dict[str, Any]]:
+        if not self.paper_reviews_path.exists():
+            return {}
+        raw = json.loads(self.paper_reviews_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+
+    def _save_paper_reviews(self, data: dict[str, dict[str, Any]]) -> None:
+        self.paper_reviews_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.paper_reviews_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.paper_reviews_path)
+
+    def mark_paper_format_reviewed(self, paper_id: str, note: str = "") -> dict[str, Any]:
+        clean_id = paper_id.strip()
+        reviews = self._load_paper_reviews()
+        entry: dict[str, Any] = {
+            "reviewed": True,
+            "note": note.strip(),
+            "reviewed_at": datetime.now(UTC).isoformat(),
+        }
+        reviews[clean_id] = entry
+        self._save_paper_reviews(reviews)
+        return entry
+
+    def get_paper_warning_details(self, paper_id: str) -> list[dict[str, Any]]:
+        bundle = self.read_paper_bundle(paper_id)
+        anchors_by_id = {str(a["anchor_id"]): a for a in bundle["anchors"]}
+        markdown = str(bundle["markdown"])
+        md_lines = markdown.splitlines()
+
+        code_labels = {
+            "BROKEN_FORMULA": "行内公式 $ 未闭合",
+            "EMPTY_SECTION": "空章节（仅有标题无正文）",
+            "MISSING_FIGURE_REF": "正文引用图表未解析到图注",
+        }
+        fix_hints = {
+            "BROKEN_FORMULA": (
+                "行内公式必须用成对的 $...$ 包裹，块级公式用 $$...$$；"
+                "若是美元金额请改写为 USD 或转义 \\$，"
+                "修改后点「保存修改并重新校验格式」。"
+            ),
+            "EMPTY_SECTION": (
+                "该标题下没有正文内容。如果只是父级大标题（正文在子标题下），"
+                "可直接点「确认格式无误」放行；如果正文丢失，请在下方 Markdown 编辑器中补全后保存。"
+            ),
+            "MISSING_FIGURE_REF": (
+                "正文提到了该图编号但 HTML 中未提取到对应 <figure> 节点。"
+                "请点上方官网原文核对原图，按需在下方编辑器补充说明后点「确认格式无误」。"
+            ),
+        }
+
+        details: list[dict[str, Any]] = []
+        for w in bundle["warnings"]:
+            code = str(w.get("code", ""))
+            aid = str(w.get("anchor_id", ""))
+            anchor = anchors_by_id.get(aid)
+            anchor_title = str(anchor.get("title", aid)) if anchor else aid
+            excerpt = str(anchor.get("text", ""))[:240] if anchor else ""
+
+            if code == "MISSING_FIGURE_REF" and not excerpt:
+                fig_num = aid.replace("fig-", "")
+                pattern = re.compile(rf"\b(?:Figure|Fig\.)\s*{re.escape(fig_num)}\b", re.IGNORECASE)
+                for line in md_lines:
+                    if pattern.search(line):
+                        excerpt = line.strip()[:240]
+                        break
+
+            details.append(
+                {
+                    "code": code,
+                    "code_zh": code_labels.get(code, code),
+                    "anchor_id": aid,
+                    "anchor_title": anchor_title,
+                    "message": str(w.get("message", "")),
+                    "excerpt": excerpt or "(该位置无正文片段)",
+                    "fix_hint": fix_hints.get(code, "请对照原文检查后保存修改或人工确认。"),
+                }
+            )
+        return details
+
+    def save_edited_paper_markdown(
+        self,
+        paper_id: str,
+        new_markdown: str,
+    ) -> list[dict[str, Any]]:
+        clean_id = paper_id.strip()
+        bundle_dir = self.config.sources_dir / clean_id
+        if not bundle_dir.exists():
+            raise FileNotFoundError(f"Source bundle not found: {clean_id}")
+
+        old_warnings_path = bundle_dir / "warnings.json"
+        old_warnings: list[dict[str, Any]] = (
+            json.loads(old_warnings_path.read_text(encoding="utf-8"))
+            if old_warnings_path.exists()
+            else []
+        )
+
+        # Re-check unbalanced inline '$' across paragraphs in the edited Markdown
+        inline_dollar_re = re.compile(r"(?<!\\)\$")
+        broken_lines: list[dict[str, Any]] = []
+        for idx, para in enumerate(re.split(r"\n\s*\n", new_markdown), start=1):
+            stripped = para.strip()
+            if not stripped or stripped.startswith("```"):
+                continue
+            without_display = stripped.replace("$$", "")
+            if len(inline_dollar_re.findall(without_display)) % 2 == 1:
+                broken_lines.append(
+                    {
+                        "code": "BROKEN_FORMULA",
+                        "anchor_id": f"para-{idx}",
+                        "message": f"Unbalanced inline LaTeX delimiter '$' in paragraph {idx}.",
+                    }
+                )
+
+        # Keep non-formula warnings + refreshed formula warnings
+        kept_warnings = [w for w in old_warnings if w.get("code") != "BROKEN_FORMULA"]
+        updated_warnings = kept_warnings + broken_lines
+
+        with self.permissions.writable_scope(f"manual fix paper.md for {clean_id}"):
+            (bundle_dir / "paper.md").write_text(new_markdown, encoding="utf-8")
+            old_warnings_path.write_text(
+                json.dumps(updated_warnings, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        return updated_warnings
+
     def get_paper_card(self, paper_id: str) -> dict[str, Any]:
         bundle = self.read_paper_bundle(paper_id)
         meta: dict[str, Any] = bundle["meta"]
@@ -190,9 +319,19 @@ class DesktopController:
         abs_url = str(meta.get("abs_url") or f"https://arxiv.org/abs/{paper_id}")
         html_url = str(meta.get("html_url") or f"https://arxiv.org/html/{paper_id}")
         ar5iv_url = f"https://ar5iv.labs.arxiv.org/html/{paper_id}"
-        needs_review = len(warnings) > 0 or len(anchors) == 0
+        review_info = self._load_paper_reviews().get(paper_id, {})
+        format_reviewed = bool(review_info.get("reviewed", False))
+        raw_needs_review = len(warnings) > 0 or len(anchors) == 0
+        needs_review = raw_needs_review and not format_reviewed
+        if format_reviewed:
+            format_status = "人工已确认"
+        elif needs_review:
+            format_status = "需要人工审查"
+        else:
+            format_status = "格式没问题"
         first_para = extract_first_paragraph(str(bundle["markdown"]))
         zh_intro = self.summary_cache.get(paper_id)
+        warning_details = self.get_paper_warning_details(paper_id) if warnings else []
         return {
             "paper_id": paper_id,
             "title": str(meta.get("title") or paper_id),
@@ -206,8 +345,11 @@ class DesktopController:
             "anchor_count": len(anchors),
             "warning_count": len(warnings),
             "warnings": warnings,
+            "warning_details": warning_details,
+            "format_reviewed": format_reviewed,
+            "format_review_note": str(review_info.get("note", "")),
             "needs_review": needs_review,
-            "format_status": "需要人工审查" if needs_review else "格式没问题",
+            "format_status": format_status,
             "first_paragraph": first_para,
             "zh_intro": zh_intro,
         }

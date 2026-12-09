@@ -614,8 +614,74 @@ def build_desktop_ui(controller: DesktopController) -> None:
                     extract_status_label = ui.label("").classes("text-xs text-slate-300")
                     viewer_md = ui.markdown(
                         "请选择一篇论文查看转换后的 Markdown 与预警信息。"
-                    ).classes("w-full max-h-96 overflow-y-auto bg-slate-900 p-3 rounded")
-                    warnings_box = ui.column().classes("w-full")
+                    ).classes("w-full max-h-80 overflow-y-auto bg-slate-900 p-3 rounded")
+                    warnings_box = ui.column().classes("w-full gap-2 mt-2")
+
+                    with ui.expansion(
+                        "在线修复 Markdown 格式（修改错误公式/补全正文后保存并重新校验）",
+                        value=False,
+                    ).classes("w-full bg-slate-900/60 rounded mt-2"):
+                        ui.label(
+                            "格式规范：行内公式用成对 $...$，块级公式用 $$...$$，"
+                            "普通美元金额写 USD 或 \\$。保存时自动临时解锁底盘并立即回锁。"
+                        ).classes("text-xs text-slate-400")
+                        md_editor = (
+                            ui.textarea(
+                                label="编辑当前论文 paper.md",
+                                placeholder="选择论文后将自动载入 paper.md 原文...",
+                            )
+                            .classes("w-full font-mono text-xs")
+                            .props("rows=12")
+                        )
+                        with ui.row().classes("w-full items-center gap-3 mt-2"):
+                            review_note_in = ui.input(
+                                "人工确认备注（可选，例如：空章节为父标题，已核对原文）"
+                            ).classes("flex-1")
+
+                            def do_save_md_fix() -> None:
+                                pid_val = paper_select.value
+                                if not pid_val:
+                                    ui.notify("请先选择一篇论文。", type="warning")
+                                    return
+                                try:
+                                    rem = controller.save_edited_paper_markdown(
+                                        str(pid_val),
+                                        str(md_editor.value or ""),
+                                    )
+                                    load_paper_viewer(str(pid_val))
+                                    render_paper_cards()
+                                    msg = (
+                                        f"已保存并重新校验：剩余 {len(rem)} 条预警"
+                                        "（底盘已自动回锁）"
+                                    )
+                                    ui.notify(
+                                        msg,
+                                        type="positive" if not rem else "info",
+                                    )
+                                except Exception as exc:
+                                    ui.notify(f"保存失败: {exc}", type="negative")
+
+                            def do_confirm_viewer_paper() -> None:
+                                pid_val = paper_select.value
+                                if not pid_val:
+                                    ui.notify("请先选择一篇论文。", type="warning")
+                                    return
+                                controller.mark_paper_format_reviewed(
+                                    str(pid_val),
+                                    note=str(review_note_in.value or "人工核对确认无误"),
+                                )
+                                load_paper_viewer(str(pid_val))
+                                render_paper_cards()
+                                ui.notify(f"{pid_val} 已确认格式无误并放行", type="positive")
+
+                            ui.button(
+                                "保存修改并重新校验格式",
+                                on_click=do_save_md_fix,
+                            ).props("color=primary")
+                            ui.button(
+                                "人工确认无误（放行）",
+                                on_click=do_confirm_viewer_paper,
+                            ).props("color=positive")
 
                     def render_paper_cards() -> None:
                         paper_cards_box.clear()
@@ -651,7 +717,9 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                                 "font-semibold text-sm"
                                             )
                                         with ui.row().classes("items-center gap-2"):
-                                            if needs_review:
+                                            if card["format_reviewed"]:
+                                                ui.badge("人工已确认", color="teal")
+                                            elif needs_review:
                                                 warn_cnt = card["warning_count"]
                                                 ui.badge(
                                                     f"需要人工审查（{warn_cnt} 条预警）",
@@ -711,11 +779,38 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                             "text-xs text-slate-300 mt-1"
                                         )
 
+                                    # Inline preview of exact format warnings if needs review
+                                    if needs_review and card["warning_details"]:
+                                        with ui.column().classes(
+                                            "w-full bg-red-950/40 border border-red-800/60 "
+                                            "rounded p-2 mt-1 gap-1"
+                                        ):
+                                            ui.label("格式问题具体位置（前 3 条）：").classes(
+                                                "text-xs font-semibold text-red-300"
+                                            )
+                                            for wd in card["warning_details"][:3]:
+                                                wd_line = (
+                                                    f"• [{wd['code_zh']}] #{wd['anchor_id']} "
+                                                    f"({wd['anchor_title']}) — {wd['excerpt']}"
+                                                )
+                                                ui.label(wd_line).classes("text-xs text-red-200")
+
                                     with ui.row().classes("items-center gap-2 mt-2"):
 
                                         def _inspect(target_pid: str = pid) -> None:
                                             paper_select.value = target_pid
                                             paper_select.update()
+
+                                        def _confirm_ok(target_pid: str = pid) -> None:
+                                            controller.mark_paper_format_reviewed(
+                                                target_pid,
+                                                note="桌面端人工核对确认无误",
+                                            )
+                                            render_paper_cards()
+                                            ui.notify(
+                                                f"{target_pid} 已标记为「人工已确认」",
+                                                type="positive",
+                                            )
 
                                         async def _translate_one(target_pid: str = pid) -> None:
                                             try:
@@ -736,9 +831,14 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                             paper_select.update()
                                             await do_extract_claims()
 
-                                        ui.button("查看全文与预警", on_click=_inspect).props(
+                                        ui.button("查看/修复格式", on_click=_inspect).props(
                                             "dense flat"
                                         )
+                                        if needs_review:
+                                            ui.button(
+                                                "确认格式无误",
+                                                on_click=_confirm_ok,
+                                            ).props("dense color=positive")
                                         if not card["zh_intro"]:
                                             ui.button(
                                                 "翻译第一段中文简介",
@@ -781,25 +881,46 @@ def build_desktop_ui(controller: DesktopController) -> None:
 
                     extract_btn.on_click(do_extract_claims)
 
+                    def load_paper_viewer(target_pid: str) -> None:
+                        bundle = controller.read_paper_bundle(target_pid)
+                        viewer_md.set_content(bundle["markdown"])
+                        md_editor.value = bundle["markdown"]
+                        details = controller.get_paper_warning_details(target_pid)
+                        card = controller.get_paper_card(target_pid)
+                        warnings_box.clear()
+                        with warnings_box:
+                            if card["format_reviewed"]:
+                                note_txt = card["format_review_note"] or "无"
+                                ui.label(
+                                    f"该论文已由人工确认格式无误（备注：{note_txt}）。"
+                                ).classes("text-xs text-teal-300 font-semibold")
+                            if details:
+                                ui.label(
+                                    f"检测到 {len(details)} 处格式预警（含位置与修复方式）："
+                                ).classes("text-red-400 font-semibold text-sm")
+                                for wd in details:
+                                    with ui.card().classes(
+                                        "w-full bg-red-950/30 border border-red-800/50 p-2"
+                                    ):
+                                        ui.label(
+                                            f"[{wd['code_zh']}] 位置：#{wd['anchor_id']} "
+                                            f"（章节：{wd['anchor_title']}）"
+                                        ).classes("text-xs font-semibold text-red-300")
+                                        ui.label(f"出错原文片段：{wd['excerpt']}").classes(
+                                            "text-xs text-slate-200"
+                                        )
+                                        ui.label(f"如何修复：{wd['fix_hint']}").classes(
+                                            "text-xs text-amber-300"
+                                        )
+                            else:
+                                ui.label("未发现结构或公式异常预警，格式完全正常。").classes(
+                                    "text-xs text-emerald-400"
+                                )
+
                     def on_paper_change(e: Any) -> None:
                         if not e.value:
                             return
-                        bundle = controller.read_paper_bundle(str(e.value))
-                        viewer_md.set_content(bundle["markdown"])
-                        warnings_box.clear()
-                        with warnings_box:
-                            if bundle["warnings"]:
-                                ui.label("解析异常预警（需人工核对原文）：").classes(
-                                    "text-red-400 font-semibold"
-                                )
-                                for w in bundle["warnings"]:
-                                    ui.label(
-                                        f"[{w['code']}] {w['anchor_id']}: {w['message']}"
-                                    ).classes("text-xs text-red-300")
-                            else:
-                                ui.label("未发现结构或公式异常预警。").classes(
-                                    "text-xs text-emerald-400"
-                                )
+                        load_paper_viewer(str(e.value))
 
                     paper_select.on_value_change(on_paper_change)
 

@@ -264,3 +264,48 @@ def test_csv_preview_and_selective_ingest(
     refreshed = {r["arxiv_id"]: r for r in ctrl.preview_csv_papers(csv_file)}
     assert refreshed["2502.00001"]["already_imported"] is True
     assert refreshed["2502.00002"]["already_imported"] is False
+
+
+def test_paper_format_warning_details_manual_fix_and_confirm(
+    temp_runtime: Path,
+    temp_external_store: Path,
+    sample_html: str,
+) -> None:
+    cfg = SystemConfig(
+        runtime_root=temp_runtime,
+        external_store_root=temp_external_store,
+        max_cpu_threads=4,
+    )
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+
+    html_file = temp_runtime / "incoming.html"
+    html_file.write_text(sample_html, encoding="utf-8")
+    ctrl.ingest_local_html("2502.00001", html_file)
+
+    # 1. Detailed warnings include exact anchor, excerpt, and fix hint
+    details = ctrl.get_paper_warning_details("2502.00001")
+    codes = {d["code"] for d in details}
+    assert "BROKEN_FORMULA" in codes
+    assert "EMPTY_SECTION" in codes
+    broken = next(d for d in details if d["code"] == "BROKEN_FORMULA")
+    assert broken["anchor_id"] == "sec-broken-math"
+    assert "$a + b = c" in broken["excerpt"]
+    assert "$" in broken["fix_hint"]
+
+    # 2. Edit paper.md to fix the broken formula -> warning clears & chassis relocks
+    bundle = ctrl.read_paper_bundle("2502.00001")
+    fixed_md = str(bundle["markdown"]).replace(
+        "$a + b = c without closing dollar.",
+        "$a + b = c$ with closing dollar.",
+    )
+    remaining = ctrl.save_edited_paper_markdown("2502.00001", fixed_md)
+    assert ctrl.get_status()["chassis_writable"] is False
+    assert all(w["code"] != "BROKEN_FORMULA" for w in remaining)
+
+    # 3. Human confirms remaining warnings (e.g. empty parent section / external fig ref)
+    ctrl.mark_paper_format_reviewed("2502.00001", note="Checked against official HTML")
+    card = ctrl.get_paper_card("2502.00001")
+    assert card["needs_review"] is False
+    assert card["format_reviewed"] is True
+    assert card["format_status"] == "人工已确认"
