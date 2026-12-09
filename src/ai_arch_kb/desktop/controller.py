@@ -311,6 +311,31 @@ class DesktopController:
             )
         return updated_warnings
 
+    def reparse_paper(self, paper_id: str) -> ParsedPaper:
+        """Re-parse an already archived paper.html with the latest HTML/LaTeX parser."""
+        clean_id = paper_id.strip()
+        bundle_dir = self.config.sources_dir / clean_id
+        html_path = bundle_dir / "paper.html"
+        if not html_path.exists():
+            raise FileNotFoundError(f"paper.html not found for {clean_id}")
+        html_text = html_path.read_text(encoding="utf-8")
+        meta_path = bundle_dir / "meta.json"
+        from ai_arch_kb.schemas import PaperMeta
+
+        meta = (
+            PaperMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
+            if meta_path.exists()
+            else None
+        )
+        _dir, parsed = save_source_bundle(
+            sources_dir=self.config.sources_dir,
+            permission_controller=self.permissions,
+            paper_id=clean_id,
+            html=html_text,
+            meta=meta,
+        )
+        return parsed
+
     def get_paper_card(self, paper_id: str) -> dict[str, Any]:
         bundle = self.read_paper_bundle(paper_id)
         meta: dict[str, Any] = bundle["meta"]

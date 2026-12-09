@@ -309,3 +309,19 @@ def test_paper_format_warning_details_manual_fix_and_confirm(
     assert card["needs_review"] is False
     assert card["format_reviewed"] is True
     assert card["format_status"] == "人工已确认"
+
+
+def test_render_markdown_with_math_html_preserves_latex_delimiters() -> None:
+    from ai_arch_kb.desktop.app import render_markdown_with_math_html
+
+    md = (
+        "Equation:\n\n"
+        r"$$ \tau_{RC}\frac{dv(t)}{dt} = -v(t) + J(t) $$"
+        "\n\n"
+        r"where $\tau_{RC} < \tau_{ref}$ and $V_{th}=1$."
+    )
+    rendered = render_markdown_with_math_html(md)
+    assert r"$$ \tau_{RC}\frac{dv(t)}{dt} = -v(t) + J(t) $$" in rendered
+    assert r"$\tau_{RC} &lt; \tau_{ref}$" in rendered
+    assert r"$V_{th}=1$" in rendered
+    assert "<em>" not in rendered

@@ -56,6 +56,22 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
 
     eq_idx = 0
     fig_idx = 0
+    math_placeholders: dict[str, str] = {}
+
+    def _is_display_math(math_node: Tag) -> bool:
+        if str(math_node.get("display", "")).lower() == "block":
+            return True
+        for parent in math_node.parents:
+            if not isinstance(parent, Tag):
+                continue
+            cls_attr = parent.get("class")
+            classes = " ".join(cls_attr) if isinstance(cls_attr, list) else str(cls_attr or "")
+            if "ltx_equation" in classes or "equation" in classes:
+                return True
+            if parent.name == "p":
+                return False
+        # Standalone <math> directly under <section> (not inside <p>) is display math
+        return math_node.parent is not None and math_node.parent.name in ("section", "div")
 
     for sec_idx, sec in enumerate(sections, start=1):
         sec_id = _unique_id(str(sec.get("id", "")), "sec", sec_idx)
@@ -63,7 +79,37 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
         heading_text = _clean_whitespace(heading.get_text(" ", strip=True)) if heading else sec_id
         heading_level = int(heading.name[1]) if heading and len(heading.name) == 2 else 2
 
-        sec_full_text = _clean_whitespace(sec.get_text(" ", strip=True))
+        # Replace <math> nodes FIRST with placeholders so:
+        # 1) anchors.json gets clean LaTeX instead of split vertical MathML chars
+        # 2) markdownify never escapes underscores '_' inside LaTeX into '\_'
+        for math_node in list(sec.find_all("math")):
+            eq_idx += 1
+            eq_id = _unique_id(str(math_node.get("id", "")), "eq", eq_idx)
+            alttext = str(math_node.get("alttext", "")).strip()
+            eq_text = alttext or _clean_whitespace(math_node.get_text(" ", strip=True))
+            anchors.append(
+                Anchor(
+                    anchor_id=eq_id,
+                    kind="formula",
+                    title=eq_id,
+                    text=eq_text,
+                )
+            )
+            token = f"KBMATHTOKEN{eq_idx}END"
+            if _is_display_math(math_node):
+                math_placeholders[token] = f"\n\n$$ {eq_text} $$\n\n"
+            else:
+                math_placeholders[token] = f"${eq_text}$"
+            math_node.replace_with(NavigableString(f" {token} "))
+
+        def _restore_tokens(raw_text: str) -> str:
+            out = raw_text
+            for tok, latex in math_placeholders.items():
+                if tok in out:
+                    out = out.replace(tok, latex.strip())
+            return out
+
+        sec_full_text = _restore_tokens(_clean_whitespace(sec.get_text(" ", strip=True)))
         non_heading_text = sec_full_text.replace(heading_text, "", 1).strip()
 
         anchors.append(
@@ -86,7 +132,7 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
             )
 
         for p_node in sec.find_all("p", recursive=False):
-            p_text = _clean_whitespace(p_node.get_text(" ", strip=True))
+            p_text = _restore_tokens(_clean_whitespace(p_node.get_text(" ", strip=True)))
             if p_text and _has_unbalanced_inline_math(p_text):
                 warnings.append(
                     AnomalyWarning(
@@ -96,30 +142,14 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
                     )
                 )
 
-        for math_node in sec.find_all("math"):
-            eq_idx += 1
-            eq_id = _unique_id(str(math_node.get("id", "")), "eq", eq_idx)
-            alttext = str(math_node.get("alttext", "")).strip()
-            eq_text = alttext or _clean_whitespace(math_node.get_text(" ", strip=True))
-            anchors.append(
-                Anchor(
-                    anchor_id=eq_id,
-                    kind="formula",
-                    title=eq_id,
-                    text=eq_text,
-                )
-            )
-            # Replace MathML with clean LaTeX block before markdownify conversion
-            math_node.replace_with(NavigableString(f"\n\n$$ {eq_text} $$\n\n"))
-
         for fig_node in sec.find_all("figure"):
             fig_idx += 1
             fig_id = _unique_id(str(fig_node.get("id", "")), "fig", fig_idx)
             caption_node = fig_node.find("figcaption")
             caption_text = (
-                _clean_whitespace(caption_node.get_text(" ", strip=True))
+                _restore_tokens(_clean_whitespace(caption_node.get_text(" ", strip=True)))
                 if caption_node
-                else _clean_whitespace(fig_node.get_text(" ", strip=True))
+                else _restore_tokens(_clean_whitespace(fig_node.get_text(" ", strip=True)))
             )
             for m in _FIGURE_REF_RE.finditer(caption_text):
                 defined_figure_nums.add(m.group(1))
@@ -137,6 +167,8 @@ def parse_paper_html(html: str, paper_id: str) -> ParsedPaper:
 
     # Convert cleaned HTML body to Markdown using mature `markdownify` wheel
     raw_md = html_to_markdown(str(root), heading_style="ATX")
+    for tok, latex in math_placeholders.items():
+        raw_md = raw_md.replace(tok, latex)
     cleaned_md = re.sub(r"\n{3,}", "\n\n", raw_md).strip()
     full_markdown = f"# {title}\n\n{cleaned_md}\n"
 

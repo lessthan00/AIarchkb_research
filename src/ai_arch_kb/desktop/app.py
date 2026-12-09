@@ -2,14 +2,85 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import os
+import re
 from pathlib import Path
 from typing import Any
 
+import markdown2
 from nicegui import run, ui
 
 from ai_arch_kb.desktop.controller import DesktopController
 from ai_arch_kb.schemas import ClaimRecord
+
+_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)(.+?)(?<!\\)\$")
+
+_KATEX_HEAD_HTML = """
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<style>
+  body, .q-card, .kb-selectable, .kb-selectable * {
+    user-select: text !important;
+    -webkit-user-select: text !important;
+  }
+  .kb-math-view { line-height: 1.7; font-size: 0.92rem; }
+  .kb-math-view h1 { font-size: 1.35rem; font-weight: 700; margin: 0.8rem 0 0.4rem; }
+  .kb-math-view h2 { font-size: 1.15rem; font-weight: 600; margin: 0.7rem 0 0.3rem; }
+  .kb-math-view h3 { font-size: 1.02rem; font-weight: 600; margin: 0.5rem 0 0.2rem; }
+  .kb-math-view p { margin: 0.45rem 0; }
+  .kb-math-view table { border-collapse: collapse; margin: 0.5rem 0; width: 100%; }
+  .kb-math-view th, .kb-math-view td { border: 1px solid #334155; padding: 0.35rem 0.5rem; }
+  .kb-math-view code { background: #1e293b; padding: 0.1rem 0.3rem; border-radius: 0.25rem; }
+</style>
+<script>
+window.kbRenderMath = function() {
+  if (typeof renderMathInElement !== 'function') { return; }
+  document.querySelectorAll('.kb-math-target').forEach(function(el) {
+    renderMathInElement(el, {
+      delimiters: [
+        {left: '$$', right: '$$', display: true},
+        {left: '$', right: '$', display: false},
+        {left: '\\\\(', right: '\\\\)', display: false},
+        {left: '\\\\[', right: '\\\\]', display: true}
+      ],
+      throwOnError: false
+    });
+  });
+};
+</script>
+"""
+
+
+def render_markdown_with_math_html(md_text: str) -> str:
+    """Convert Markdown to HTML while protecting $$...$$ and $...$ LaTeX from markdown2."""
+    placeholders: dict[str, str] = {}
+
+    def _stash_display(match: re.Match[str]) -> str:
+        key = f"KBRENDERMATH{len(placeholders)}END"
+        escaped = html_lib.escape(match.group(1), quote=False)
+        placeholders[key] = f"$${escaped}$$"
+        return key
+
+    def _stash_inline(match: re.Match[str]) -> str:
+        key = f"KBRENDERMATH{len(placeholders)}END"
+        escaped = html_lib.escape(match.group(1), quote=False)
+        placeholders[key] = f"${escaped}$"
+        return key
+
+    protected = _DISPLAY_MATH_RE.sub(_stash_display, md_text)
+    protected = _INLINE_MATH_RE.sub(_stash_inline, protected)
+    rendered = str(
+        markdown2.markdown(
+            protected,
+            extras=["fenced-code-blocks", "tables", "break-on-newline"],
+        )
+    )
+    for key, val in placeholders.items():
+        rendered = rendered.replace(key, val)
+    return rendered
 
 
 def build_desktop_ui(controller: DesktopController) -> None:
@@ -19,6 +90,7 @@ def build_desktop_ui(controller: DesktopController) -> None:
     def index_page() -> None:
         controller.initialize_system()
         ui.dark_mode(True)
+        ui.add_head_html(_KATEX_HEAD_HTML)
 
         status_labels: dict[str, Any] = {}
 
@@ -612,10 +684,48 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             "一档模型自动抽取候选结论",
                         ).props("color=accent")
                     extract_status_label = ui.label("").classes("text-xs text-slate-300")
-                    viewer_md = ui.markdown(
-                        "请选择一篇论文查看转换后的 Markdown 与预警信息。"
-                    ).classes("w-full max-h-80 overflow-y-auto bg-slate-900 p-3 rounded")
-                    warnings_box = ui.column().classes("w-full gap-2 mt-2")
+                    viewer_md = ui.html(
+                        "<p class='text-slate-400'>"
+                        "请选择一篇论文查看转换后的 Markdown 与数学公式渲染。</p>",
+                        sanitize=False,
+                    ).classes(
+                        "w-full max-h-96 overflow-y-auto bg-slate-900 p-4 rounded "
+                        "kb-selectable kb-math-view kb-math-target"
+                    )
+                    with ui.row().classes("items-center gap-2 mt-1"):
+
+                        def do_copy_full_md() -> None:
+                            pid_val = paper_select.value
+                            if not pid_val:
+                                ui.notify("请先选择一篇论文。", type="warning")
+                                return
+                            bundle = controller.read_paper_bundle(str(pid_val))
+                            ui.clipboard.write(str(bundle["markdown"]))
+                            ui.notify(f"已复制 {pid_val} 的完整 Markdown 原文", type="positive")
+
+                        async def do_reparse_paper() -> None:
+                            pid_val = paper_select.value
+                            if not pid_val:
+                                ui.notify("请先选择一篇论文。", type="warning")
+                                return
+                            try:
+                                parsed = await run.io_bound(controller.reparse_paper, str(pid_val))
+                                load_paper_viewer(str(pid_val))
+                                render_paper_cards()
+                                msg = (
+                                    f"已重解析 {pid_val} 公式与锚点"
+                                    f"（剩余预警 {len(parsed.warnings)} 条）"
+                                )
+                                ui.notify(msg, type="positive")
+                            except Exception as exc:
+                                ui.notify(f"重解析失败: {exc}", type="negative")
+
+                        ui.button("复制整篇 Markdown", on_click=do_copy_full_md).props("dense flat")
+                        ui.button(
+                            "重新解析 HTML 数学公式",
+                            on_click=do_reparse_paper,
+                        ).props("dense color=secondary")
+                    warnings_box = ui.column().classes("w-full gap-2 mt-2 kb-selectable")
 
                     with ui.expansion(
                         "在线修复 Markdown 格式（修改错误公式/补全正文后保存并重新校验）",
@@ -848,6 +958,7 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                             "一档抽取结论",
                                             on_click=_extract_one,
                                         ).props("dense color=accent")
+                        ui.run_javascript("setTimeout(() => window.kbRenderMath(), 100);")
 
                     async def do_extract_claims() -> None:
                         selected = paper_select.value
@@ -883,7 +994,9 @@ def build_desktop_ui(controller: DesktopController) -> None:
 
                     def load_paper_viewer(target_pid: str) -> None:
                         bundle = controller.read_paper_bundle(target_pid)
-                        viewer_md.set_content(bundle["markdown"])
+                        viewer_md.set_content(
+                            render_markdown_with_math_html(str(bundle["markdown"]))
+                        )
                         md_editor.value = bundle["markdown"]
                         details = controller.get_paper_warning_details(target_pid)
                         card = controller.get_paper_card(target_pid)
@@ -899,15 +1012,33 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                     f"检测到 {len(details)} 处格式预警（含位置与修复方式）："
                                 ).classes("text-red-400 font-semibold text-sm")
                                 for wd in details:
+                                    excerpt_txt = str(wd["excerpt"])
                                     with ui.card().classes(
-                                        "w-full bg-red-950/30 border border-red-800/50 p-2"
+                                        "w-full bg-red-950/30 border border-red-800/50 p-2 "
+                                        "kb-selectable"
                                     ):
-                                        ui.label(
-                                            f"[{wd['code_zh']}] 位置：#{wd['anchor_id']} "
-                                            f"（章节：{wd['anchor_title']}）"
-                                        ).classes("text-xs font-semibold text-red-300")
-                                        ui.label(f"出错原文片段：{wd['excerpt']}").classes(
-                                            "text-xs text-slate-200"
+                                        with ui.row().classes(
+                                            "w-full items-center justify-between"
+                                        ):
+                                            ui.label(
+                                                f"[{wd['code_zh']}] 位置：#{wd['anchor_id']} "
+                                                f"（章节：{wd['anchor_title']}）"
+                                            ).classes("text-xs font-semibold text-red-300")
+
+                                            def _copy_excerpt(txt: str = excerpt_txt) -> None:
+                                                ui.clipboard.write(txt)
+                                                ui.notify("已复制出错原文片段", type="positive")
+
+                                            ui.button("复制片段", on_click=_copy_excerpt).props(
+                                                "dense flat size=sm"
+                                            )
+                                        ui.html(
+                                            render_markdown_with_math_html(
+                                                f"**出错原文片段：** {excerpt_txt}"
+                                            ),
+                                            sanitize=False,
+                                        ).classes(
+                                            "text-xs text-slate-200 kb-math-target kb-selectable"
                                         )
                                         ui.label(f"如何修复：{wd['fix_hint']}").classes(
                                             "text-xs text-amber-300"
@@ -916,6 +1047,7 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                 ui.label("未发现结构或公式异常预警，格式完全正常。").classes(
                                     "text-xs text-emerald-400"
                                 )
+                        ui.run_javascript("setTimeout(() => window.kbRenderMath(), 80);")
 
                     def on_paper_change(e: Any) -> None:
                         if not e.value:

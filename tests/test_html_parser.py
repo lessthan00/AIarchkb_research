@@ -38,3 +38,38 @@ def test_parse_paper_html_flags_anomalies(sample_html: str) -> None:
     assert "EMPTY_SECTION" in codes
     assert "BROKEN_FORMULA" in codes
     assert "MISSING_FIGURE_REF" in codes
+
+
+def test_parse_paper_html_preserves_unescaped_inline_and_display_latex() -> None:
+    html = """<!DOCTYPE html>
+<html><head><title>LIF Spiking Test</title></head>
+<body><article>
+<section id="sec-lif">
+  <h2>2.2 LIF Neurons</h2>
+  <p>The LIF neuron dynamics are given by</p>
+  <table class="ltx_equation">
+    <tr><td>
+      <math id="eq-lif" display="inline"
+            alttext="\\displaystyle\\tau_{RC}\\frac{dv(t)}{dt}=-v(t)+J(t)">
+        <mrow><mi>τ</mi><mi>R</mi><mi>C</mi></mrow>
+      </math>
+    </td><td>(1)</td></tr>
+  </table>
+  <p>where <math alttext="v(t)" display="inline"><mi>v</mi></math> is voltage and
+  <math alttext="\\tau_{RC}" display="inline"><mi>τ</mi></math> is time constant.</p>
+</section>
+</article></body></html>"""
+
+    parsed = parse_paper_html(html, paper_id="1510.08829")
+    # Underscores inside LaTeX must NOT be escaped to \_
+    assert r"\tau_{RC}" in parsed.markdown
+    assert r"\tau\_{RC}" not in parsed.markdown
+    # Display equation in ltx_equation table uses $$...$$, inline uses $...$
+    assert r"$$ \displaystyle\tau_{RC}\frac{dv(t)}{dt}=-v(t)+J(t) $$" in parsed.markdown
+    assert r"$v(t)$" in parsed.markdown
+    assert r"$\tau_{RC}$" in parsed.markdown
+
+    # Anchor text must contain clean LaTeX instead of split vertical MathML characters
+    sec_anchor = next(a for a in parsed.anchors if a.anchor_id == "sec-lif")
+    assert r"\tau_{RC}" in sec_anchor.text
+    assert "τ R C" not in sec_anchor.text
