@@ -19,7 +19,7 @@ SAMPLE_PAPER_HTML = """<!DOCTYPE html>
     <article>
       <section id="sec-intro">
         <h1>1 Introduction</h1>
-        <p>Multi-Head Latent Attention (MLA) compresses KV cache by 93.3% compared to standard MHA.</p>
+        <p>Multi-Head Latent Attention (MLA) compresses KV cache by 93.3% vs standard MHA.</p>
       </section>
       <section id="sec-method">
         <h2>2 Architecture and Compression</h2>
@@ -29,7 +29,7 @@ SAMPLE_PAPER_HTML = """<!DOCTYPE html>
         </math>
         <figure id="fig-1">
           <img src="arch.png" alt="MLA Architecture" />
-          <figcaption>Figure 1: MLA reduces KV cache memory by 93.3% at 128K context length.</figcaption>
+          <figcaption>Figure 1: MLA reduces KV cache by 93.3% at 128K context.</figcaption>
         </figure>
       </section>
       <section id="sec-results">

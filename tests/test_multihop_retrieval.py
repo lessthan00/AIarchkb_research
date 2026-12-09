@@ -50,7 +50,7 @@ def _build_store(temp_runtime: Path) -> KnowledgeStore:
             claim_id="c2",
             paper_id="2502.00001",
             claim_type="mechanism",
-            mechanism="Decoupled RoPE carries rotary positional embedding separately from latent KV",
+            mechanism="Decoupled RoPE carries rotary positional embedding separately from KV",
             result="Preserves positional accuracy during matrix absorption",
             source_anchor="sec-rope",
             scale_boundary="7B, 128K",

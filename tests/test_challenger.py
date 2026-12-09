@@ -45,9 +45,11 @@ def test_challenger_validates_citations_against_converged_evidence() -> None:
     def fake_tier3_llm(prompt: str) -> ChallengeReport:
         return ChallengeReport(
             feasibility="Conditionally feasible on CPU at toy scale.",
-            conflicts=["7B/128K memory savings may not dominate latency at 10M/512-token CPU scale."],
+            conflicts=[
+                "7B/128K memory savings may not dominate latency at 10M/512-token CPU scale."
+            ],
             counter_arguments=[
-                "Projection overhead W_DKV/W_UKV can outweigh KV bandwidth savings on small CPU models."
+                "Projection overhead W_DKV/W_UKV can outweigh KV savings on small CPU models."
             ],
             small_scale_experiment_plan=[
                 "Benchmark standard MHA vs MLA at d_model=256, seq_len=512 on 4 CPU threads."

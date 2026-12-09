@@ -35,7 +35,7 @@ def test_validator_highlights_numeric_mismatch_and_gates_review_queue(
     parsed = parse_paper_html(sample_html, paper_id="2502.00001")
     validator = ClaimValidator()
 
-    # Valid anchor, but claims 99.9% instead of 93.3% -> accepted to human review with highlight warning
+    # Valid anchor, but claims 99.9% instead of 93.3% -> review queue with highlight warning
     claim_with_mismatch = ClaimRecord(
         claim_id="c-warn-1",
         paper_id="2502.00001",
