@@ -96,7 +96,9 @@ def test_curated_catalog_csv_is_valid_and_rich() -> None:
     assert catalog_path.exists(), "Curated catalog CSV must exist"
 
     rows = load_arxiv_csv(catalog_path)
-    assert len(rows) >= 50, f"Expected at least 50 curated landmark papers, got {len(rows)}"
+    assert len(rows) >= 200, f"Expected at least 200 curated landmark papers, got {len(rows)}"
+    categories = {r.category for r in rows}
+    assert len(categories) >= 10, f"Expected at least 10 categories, got {len(categories)}"
 
     seen: set[str] = set()
     for row in rows:

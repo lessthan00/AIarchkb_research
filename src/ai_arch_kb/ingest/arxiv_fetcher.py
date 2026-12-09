@@ -221,7 +221,7 @@ def ingest_arxiv_csv(
     permission_controller: PermissionController,
     category: str | None = None,
     limit: int | None = None,
-    delay_seconds: float = 1.5,
+    delay_seconds: float = 3.2,
     fetcher: Callable[[str], tuple[Path, ParsedPaper]] | None = None,
 ) -> BatchIngestReport:
     """Batch-ingest arXiv papers from a CSV file, skipping cached items and isolating errors."""

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import stat
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -58,10 +62,17 @@ def sample_html() -> str:
 
 
 @pytest.fixture
-def temp_runtime(tmp_path: Path) -> Path:
+def temp_runtime(tmp_path: Path) -> Iterator[Path]:
     runtime = tmp_path / "runtime"
     runtime.mkdir(parents=True, exist_ok=True)
-    return runtime
+    yield runtime
+    # Restore write bit on test temp files so Windows pytest tmpdir rotation never hits WinError 5
+    for root, _dirs, files in os.walk(runtime):
+        for name in files:
+            fpath = Path(root) / name
+            if not fpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(fpath, fpath.stat().st_mode | stat.S_IWRITE)
 
 
 @pytest.fixture

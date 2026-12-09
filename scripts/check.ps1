@@ -21,7 +21,8 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[4/4] Running Pytest verification suite..." -ForegroundColor Cyan
-    uv run --python 3.12 pytest -o "cache_dir=$env:AI_ARCH_KB_PYTEST_CACHE"
+    $PytestTmp = Join-Path $env:AI_ARCH_KB_PYTEST_CACHE "tmp"
+    uv run --python 3.12 pytest -o "cache_dir=$env:AI_ARCH_KB_PYTEST_CACHE" --basetemp "$PytestTmp"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "ALL CHECKS PASSED!" -ForegroundColor Green
