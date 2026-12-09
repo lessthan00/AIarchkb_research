@@ -17,11 +17,11 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[3/4] Running Mypy strict type check..." -ForegroundColor Cyan
-    uv run --python 3.12 mypy src
+    uv run --python 3.12 mypy --cache-dir "$env:MYPY_CACHE_DIR" src
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[4/4] Running Pytest verification suite..." -ForegroundColor Cyan
-    uv run --python 3.12 pytest
+    uv run --python 3.12 pytest -o "cache_dir=$env:AI_ARCH_KB_PYTEST_CACHE"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "ALL CHECKS PASSED!" -ForegroundColor Green
