@@ -8,6 +8,7 @@ from typing import Any
 from nicegui import run, ui
 
 from ai_arch_kb.desktop.controller import DesktopController
+from ai_arch_kb.schemas import ClaimRecord
 
 
 def build_desktop_ui(controller: DesktopController) -> None:
@@ -190,15 +191,61 @@ def build_desktop_ui(controller: DesktopController) -> None:
                     ui.button("开始批量 CSV 导入", on_click=do_ingest_csv).props("color=positive")
 
                 with ui.card().classes("w-full mt-4"):
-                    ui.label("双源本对照阅读器（Markdown + 锚点预警）").classes("font-semibold")
-                    paper_select = ui.select(
-                        options=controller.list_papers(),
-                        label="选择已归档论文",
-                    ).classes("w-72")
+                    ui.label("双源本对照阅读器（Markdown + 锚点预警 + 一档自动抽取）").classes(
+                        "font-semibold"
+                    )
+                    with ui.row().classes("w-full items-center gap-3"):
+                        paper_select = ui.select(
+                            options=controller.list_papers(),
+                            label="选择已归档论文",
+                        ).classes("w-72")
+                        max_claims_in = ui.number(
+                            "抽取上限",
+                            value=8,
+                            min=1,
+                            max=20,
+                            step=1,
+                        ).classes("w-28")
+                        extract_btn = ui.button(
+                            "一档模型自动抽取候选结论",
+                        ).props("color=accent")
+                    extract_status_label = ui.label("").classes("text-xs text-slate-300")
                     viewer_md = ui.markdown(
                         "请选择一篇论文查看转换后的 Markdown 与预警信息。"
                     ).classes("w-full max-h-96 overflow-y-auto bg-slate-900 p-3 rounded")
                     warnings_box = ui.column().classes("w-full")
+
+                    async def do_extract_claims() -> None:
+                        selected = paper_select.value
+                        if not selected:
+                            ui.notify("请先选择一篇已归档论文。", type="warning")
+                            return
+                        limit_val = max(1, int(max_claims_in.value or 8))
+                        extract_status_label.text = (
+                            f"正在调用一档模型（deepseek-chat JSON Mode）抽取 {selected} "
+                            "并执行锚点硬校验..."
+                        )
+                        try:
+                            rep = await run.io_bound(
+                                controller.extract_claims_for_paper,
+                                str(selected),
+                                limit_val,
+                            )
+                            summary = (
+                                f"抽取完成：{selected} | "
+                                f"入审阅队列 {len(rep.queued_items)} 条 | "
+                                f"锚点缺失重抽 {rep.retried_count} 次 | "
+                                f"最终拒绝 {len(rep.rejected_outcomes)} 条"
+                            )
+                            extract_status_label.text = summary
+                            ui.notify(summary, type="positive")
+                            render_review_queue()
+                            refresh_header()
+                        except Exception as exc:
+                            extract_status_label.text = f"抽取失败: {exc}"
+                            ui.notify(f"自动抽取失败: {exc}", type="negative")
+
+                    extract_btn.on_click(do_extract_claims)
 
                     def on_paper_change(e: Any) -> None:
                         if not e.value:
@@ -276,20 +323,25 @@ def build_desktop_ui(controller: DesktopController) -> None:
                 ui.button("刷新审阅队列", on_click=render_review_queue).props("flat")
                 render_review_queue()
 
-            # --- Tab 4: Search & SAG2 Multi-Hop ---
+            # --- Tab 4: Search, SAG2 Multi-Hop & Tier-3 Adversarial Challenger ---
             with ui.tab_panel(tab_search):
+                last_evidence: list[ClaimRecord] = []
+
                 with ui.row().classes("w-full items-center gap-3"):
                     q_input = ui.input("输入检索问题或架构术语").classes("flex-1")
                     pid_filter = ui.input("按 paper_id 过滤（可选）").classes("w-48")
                     multihop_sw = ui.switch("开启 SAG2 多跳 (DeepSeek)", value=False)
                 results_box = ui.column().classes("w-full gap-2 mt-4")
 
-                def do_search() -> None:
+                async def do_search() -> None:
                     results_box.clear()
                     try:
                         if multihop_sw.value:
-                            res = controller.search_multihop(
-                                q_input.value, paper_id=pid_filter.value
+                            res = await run.io_bound(
+                                controller.search_multihop,
+                                q_input.value,
+                                10,
+                                pid_filter.value,
                             )
                             hits = res.evidence
                             meta_line = (
@@ -301,6 +353,11 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                 q_input.value, paper_id=pid_filter.value
                             )
                             meta_line = f"阶段 1 BM25 命中: {len(hits)} 条"
+
+                        last_evidence.clear()
+                        last_evidence.extend(hits)
+                        if not challenge_dir_in.value and q_input.value.strip():
+                            challenge_dir_in.value = q_input.value.strip()
 
                         with results_box:
                             ui.label(meta_line).classes("text-xs text-slate-400")
@@ -319,6 +376,82 @@ def build_desktop_ui(controller: DesktopController) -> None:
                         ui.notify(f"检索失败: {exc}", type="negative")
 
                 ui.button("执行检索", on_click=do_search).props("color=primary")
+
+                with ui.card().classes("w-full mt-4"):
+                    ui.label("三档强制反方质询（deepseek-reasoner + 账本预扣 + 报告落盘）").classes(
+                        "font-semibold"
+                    )
+                    ui.label(
+                        "基于上方检索收敛的高纯度证据，强制检验可行性、规模边界外推风险与反方硬伤，"
+                        "并将报告落盘到 runtime/reports。"
+                    ).classes("text-xs text-slate-400")
+                    with ui.row().classes("w-full items-center gap-3"):
+                        challenge_dir_in = ui.input("拟验证研究方向（默认沿用检索问题）").classes(
+                            "flex-1"
+                        )
+                        challenge_btn = ui.button("生成反方质询报告并落盘").props(
+                            "color=deep-orange"
+                        )
+                    challenge_status = ui.label("").classes("text-xs text-slate-300")
+                    challenge_output = ui.column().classes("w-full gap-2 mt-2")
+
+                    async def do_challenge() -> None:
+                        direction = (challenge_dir_in.value or q_input.value or "").strip()
+                        if not direction:
+                            ui.notify("请输入拟验证的研究方向。", type="warning")
+                            return
+                        if not last_evidence:
+                            ui.notify(
+                                "请先执行检索以收敛证据（推荐开启 SAG2 多跳）。",
+                                type="warning",
+                            )
+                            return
+                        challenge_status.text = (
+                            f"正在调用三档模型（deepseek-reasoner）基于 {len(last_evidence)} "
+                            "条收敛证据生成反方质询报告..."
+                        )
+                        try:
+                            saved = await run.io_bound(
+                                controller.run_direction_challenge,
+                                direction,
+                                list(last_evidence),
+                            )
+                            rep = saved.report
+                            challenge_status.text = (
+                                f"报告已落盘：{saved.markdown_path}（JSON: {saved.json_path}）"
+                            )
+                            challenge_output.clear()
+                            with challenge_output:
+                                ui.label(f"可行性评估：{rep.feasibility}").classes(
+                                    "text-sm font-semibold text-emerald-300"
+                                )
+                                if rep.conflicts:
+                                    ui.label("潜在冲突与规模边界风险：").classes(
+                                        "text-xs font-semibold text-amber-300 mt-1"
+                                    )
+                                    for c in rep.conflicts:
+                                        ui.label(f"• {c}").classes("text-xs text-amber-200")
+                                ui.label("强制反方质询（潜在硬伤）：").classes(
+                                    "text-xs font-semibold text-red-400 mt-1"
+                                )
+                                for arg in rep.counter_arguments:
+                                    ui.label(f"• {arg}").classes("text-xs text-red-300")
+                                if rep.small_scale_experiment_plan:
+                                    ui.label("单机 CPU 小规模对照实验建议：").classes(
+                                        "text-xs font-semibold text-sky-300 mt-1"
+                                    )
+                                    for step in rep.small_scale_experiment_plan:
+                                        ui.label(f"• {step}").classes("text-xs text-sky-200")
+                                ui.label(f"引用证据 ID：{', '.join(rep.cited_claim_ids)}").classes(
+                                    "text-xs text-slate-400 mt-1"
+                                )
+                            ui.notify("三档反方质询报告已生成并落盘", type="positive")
+                            refresh_header()
+                        except Exception as exc:
+                            challenge_status.text = f"质询生成失败: {exc}"
+                            ui.notify(f"反方质询失败: {exc}", type="negative")
+
+                    challenge_btn.on_click(do_challenge)
 
             # --- Tab 5: Isolated Experiment Workspaces ---
             with ui.tab_panel(tab_exp):

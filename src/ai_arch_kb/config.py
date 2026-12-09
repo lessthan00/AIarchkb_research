@@ -73,6 +73,10 @@ class SystemConfig:
         return self.runtime_root / "ledger"
 
     @property
+    def reports_dir(self) -> Path:
+        return self.runtime_root / "reports"
+
+    @property
     def embedding_cache_path(self) -> Path:
         return self.external_store_root / "embedding_cache.json"
 

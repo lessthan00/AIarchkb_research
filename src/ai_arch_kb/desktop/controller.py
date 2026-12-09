@@ -16,18 +16,30 @@ from ai_arch_kb.ingest.arxiv_fetcher import (
     save_source_bundle,
     snapshot_github_repo,
 )
+from ai_arch_kb.ingest.extractor import (
+    ClaimExtractionPipeline,
+    ClaimExtractorProtocol,
+    DeepSeekClaimExtractor,
+)
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
+from ai_arch_kb.retrieval.challenger import (
+    DeepSeekChallengerClient,
+    DirectionChallenger,
+    save_challenge_report,
+)
 from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge, MultiHopRetriever
 from ai_arch_kb.schemas import (
     Anchor,
     ClaimRecord,
     CleanupReport,
+    ExtractionReport,
     MultiHopResult,
     ParsedPaper,
     ResourceSnapshot,
     ReviewItem,
+    SavedChallengeReport,
     ValidationOutcome,
 )
 from ai_arch_kb.store.lancedb_store import KnowledgeStore
@@ -69,6 +81,7 @@ class DesktopController:
             self.config.staging_dir,
             self.config.workspace_root,
             self.config.ledger_dir,
+            self.config.reports_dir,
             self.config.external_store_root,
         ):
             folder.mkdir(parents=True, exist_ok=True)
@@ -184,6 +197,35 @@ class DesktopController:
             self.review_queue.enqueue(claim, outcome)
         return outcome
 
+    def extract_claims_for_paper(
+        self,
+        paper_id: str,
+        max_claims: int = 8,
+        extractor: ClaimExtractorProtocol | None = None,
+    ) -> ExtractionReport:
+        bundle_dir = self.config.sources_dir / paper_id.strip()
+        if not bundle_dir.exists():
+            raise FileNotFoundError(f"Source bundle not found for paper_id={paper_id}")
+
+        active_extractor = extractor
+        if active_extractor is None:
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            active_extractor = DeepSeekClaimExtractor(
+                api_key=api_key,
+                base_url=self.config.models.tier1_base_url,
+                model=self.config.models.tier1_model,
+                ledger=self.ledger,
+            )
+
+        pipeline = ClaimExtractionPipeline(
+            extractor=active_extractor,
+            validator=self.validator,
+            review_queue=self.review_queue,
+        )
+        return pipeline.extract_from_bundle(bundle_dir=bundle_dir, max_claims=max_claims)
+
     def list_review_queue(self) -> list[ReviewItem]:
         return self.review_queue.list_all()
 
@@ -230,6 +272,49 @@ class DesktopController:
             query=query,
             paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
         )
+
+    def run_direction_challenge(
+        self,
+        research_direction: str,
+        evidence: list[ClaimRecord],
+        challenger: DirectionChallenger | None = None,
+    ) -> SavedChallengeReport:
+        direction = research_direction.strip()
+        if not direction:
+            raise ValueError("Research direction must not be empty.")
+        if not evidence:
+            raise ValueError("Cannot run adversarial challenge with empty evidence list.")
+
+        active_challenger = challenger
+        if active_challenger is None:
+            api_key = (
+                os.environ.get("TIER3_API_KEY", "").strip()
+                or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            )
+            if not api_key:
+                raise RuntimeError(
+                    "TIER3_API_KEY or DEEPSEEK_API_KEY is not set in .env or environment variables."
+                )
+            tier3_client = DeepSeekChallengerClient(
+                api_key=api_key,
+                base_url=self.config.models.tier3_base_url,
+                model=self.config.models.tier3_model,
+                ledger=self.ledger,
+            )
+            active_challenger = DirectionChallenger(llm_callable=tier3_client)
+
+        report = active_challenger.evaluate(research_direction=direction, evidence=evidence)
+        return save_challenge_report(
+            report=report,
+            research_direction=direction,
+            evidence=evidence,
+            reports_dir=self.config.reports_dir,
+        )
+
+    def list_challenge_reports(self) -> list[Path]:
+        if not self.config.reports_dir.exists():
+            return []
+        return sorted(self.config.reports_dir.glob("*.md"), reverse=True)
 
     def list_experiments(self) -> list[str]:
         if not self.config.workspace_root.exists():

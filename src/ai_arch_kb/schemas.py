@@ -70,6 +70,18 @@ class ReviewItem(BaseModel):
     reviewed_at: str = ""
 
 
+class ClaimExtractionBatch(BaseModel):
+    claims: list[ClaimRecord] = Field(default_factory=list)
+
+
+class ExtractionReport(BaseModel):
+    paper_id: str
+    total_extracted: int = 0
+    queued_items: list[ReviewItem] = Field(default_factory=list)
+    rejected_outcomes: list[ValidationOutcome] = Field(default_factory=list)
+    retried_count: int = 0
+
+
 class RelevantEvidence(BaseModel):
     claim_id: str
     reason: str
@@ -95,6 +107,14 @@ class ChallengeReport(BaseModel):
     counter_arguments: list[str] = Field(default_factory=list)
     small_scale_experiment_plan: list[str] = Field(default_factory=list)
     cited_claim_ids: list[str] = Field(default_factory=list)
+
+
+class SavedChallengeReport(BaseModel):
+    research_direction: str
+    report: ChallengeReport
+    json_path: str
+    markdown_path: str
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class LedgerEvent(BaseModel):

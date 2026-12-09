@@ -18,9 +18,15 @@ from ai_arch_kb.ingest.arxiv_fetcher import (
     save_source_bundle,
     snapshot_github_repo,
 )
+from ai_arch_kb.ingest.extractor import ClaimExtractionPipeline, DeepSeekClaimExtractor
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
+from ai_arch_kb.retrieval.challenger import (
+    DeepSeekChallengerClient,
+    DirectionChallenger,
+    save_challenge_report,
+)
 from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge, MultiHopRetriever
 from ai_arch_kb.schemas import Anchor, ClaimRecord
 from ai_arch_kb.store.lancedb_store import KnowledgeStore
@@ -64,6 +70,7 @@ def cmd_init() -> None:
         cfg.staging_dir,
         cfg.workspace_root,
         cfg.ledger_dir,
+        cfg.reports_dir,
         cfg.external_store_root,
     ):
         folder.mkdir(parents=True, exist_ok=True)
@@ -232,6 +239,45 @@ def cmd_validate_claims(
     console.print(f"Queued for human review: {accepted_count} | Rejected: {rejected_count}")
 
 
+@app.command("extract-claims")
+def cmd_extract_claims(
+    paper_id: Annotated[str, typer.Argument(help="Archived paper_id in readonly_chassis/sources")],
+    max_claims: Annotated[int, typer.Option("--max-claims", help="Max claims to extract")] = 8,
+) -> None:
+    """Auto-extract candidate ClaimRecords via Tier-1 deepseek-chat, validate, and enqueue."""
+    cfg, _perm, _store, ledger = _ctx()
+    bundle_dir = cfg.sources_dir / paper_id
+    if not bundle_dir.exists():
+        console.print(f"[red]Archived paper bundle not found: {paper_id}[/red]")
+        raise typer.Exit(code=1)
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        console.print("[red]DEEPSEEK_API_KEY is required for extract-claims.[/red]")
+        raise typer.Exit(code=1)
+
+    extractor = DeepSeekClaimExtractor(
+        api_key=api_key,
+        base_url=cfg.models.tier1_base_url,
+        model=cfg.models.tier1_model,
+        ledger=ledger,
+    )
+    pipeline = ClaimExtractionPipeline(
+        extractor=extractor,
+        validator=ClaimValidator(),
+        review_queue=ReviewQueue(cfg.review_queue_path),
+    )
+    report = pipeline.extract_from_bundle(bundle_dir=bundle_dir, max_claims=max_claims)
+    console.print(
+        f"[green]Extraction complete for {paper_id}:[/green] "
+        f"Queued for review: {len(report.queued_items)} | "
+        f"Retried: {report.retried_count} | "
+        f"Rejected: {len(report.rejected_outcomes)}"
+    )
+    for outcome in report.rejected_outcomes:
+        console.print(f"  [red]REJECTED {outcome.claim_id}:[/red] {outcome.rejection_reason}")
+
+
 @app.command("approve")
 def cmd_approve(
     claim_id: Annotated[str, typer.Argument(help="Claim ID in review queue")],
@@ -295,6 +341,70 @@ def cmd_search(
             hit.scale_boundary,
         )
     console.print(table)
+
+
+@app.command("challenge")
+def cmd_challenge(
+    direction: Annotated[str, typer.Argument(help="Research direction or hypothesis to challenge")],
+    limit: Annotated[int, typer.Option("--limit", help="Top-K evidence claims")] = 10,
+    paper_id: Annotated[str | None, typer.Option("--paper-id", help="Filter by paper_id")] = None,
+    multihop: Annotated[
+        bool, typer.Option("--multihop/--no-multihop", help="Use SAG2 multi-hop before challenge")
+    ] = True,
+) -> None:
+    """Retrieve evidence and run Tier-3 mandatory adversarial challenge, saving report to disk."""
+    cfg, _perm, store, ledger = _ctx()
+    if multihop:
+        t1_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not t1_key:
+            console.print("[red]DEEPSEEK_API_KEY is required for --multihop retrieval.[/red]")
+            raise typer.Exit(code=1)
+        judge = DeepSeekBatchJudge(
+            api_key=t1_key,
+            base_url=cfg.models.tier1_base_url,
+            model=cfg.models.tier1_model,
+            ledger=ledger,
+        )
+        retriever = MultiHopRetriever(
+            store=store,
+            judge=judge,
+            max_hops=cfg.max_retrieval_hops,
+            top_k=limit,
+        )
+        evidence = retriever.retrieve(query=direction, paper_id=paper_id).evidence
+    else:
+        evidence = store.search_bm25(query=direction, limit=limit, paper_id=paper_id)
+
+    if not evidence:
+        console.print("[yellow]No evidence retrieved; cannot run adversarial challenge.[/yellow]")
+        raise typer.Exit(code=1)
+
+    t3_key = (
+        os.environ.get("TIER3_API_KEY", "").strip()
+        or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    )
+    if not t3_key:
+        console.print("[red]TIER3_API_KEY or DEEPSEEK_API_KEY is required for challenge.[/red]")
+        raise typer.Exit(code=1)
+
+    tier3_client = DeepSeekChallengerClient(
+        api_key=t3_key,
+        base_url=cfg.models.tier3_base_url,
+        model=cfg.models.tier3_model,
+        ledger=ledger,
+    )
+    challenger = DirectionChallenger(llm_callable=tier3_client)
+    report = challenger.evaluate(research_direction=direction, evidence=evidence)
+    saved = save_challenge_report(
+        report=report,
+        research_direction=direction,
+        evidence=evidence,
+        reports_dir=cfg.reports_dir,
+    )
+    console.print(f"[green]Feasibility:[/green] {report.feasibility}")
+    for arg in report.counter_arguments:
+        console.print(f"  [red]Counter-argument:[/red] {arg}")
+    console.print(f"[green]Saved report:[/green] {saved.markdown_path}")
 
 
 @app.command("exp-new")
