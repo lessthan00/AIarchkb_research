@@ -120,3 +120,25 @@ def test_desktop_controller_lists_code_only_github_snapshots(
     assert snaps[0]["repo_name"] == "toy_arch_repo"
     assert snaps[0]["code_only"] is True
     assert snaps[0]["kept_files"] == 3
+
+    # Batch snapshot from archived paper meta.json skips existing & clones new repos
+    origin_repo2 = tmp_path / "second_arch_repo"
+    _create_sample_git_repo(origin_repo2)
+    bundle = ctrl.config.sources_dir / "2502.00099"
+    with ctrl.permissions.writable_scope("seed meta"):
+        bundle.mkdir(parents=True, exist_ok=True)
+        (bundle / "meta.json").write_text(
+            json.dumps(
+                {
+                    "paper_id": "2502.00099",
+                    "title": "Test",
+                    "github_urls": [str(origin_repo), str(origin_repo2)],
+                }
+            ),
+            encoding="utf-8",
+        )
+    batch_res = ctrl.snapshot_all_paper_repos(code_only=True)
+    assert batch_res["total"] == 2
+    assert batch_res["skipped"] == ["toy_arch_repo"]
+    assert batch_res["succeeded"] == ["second_arch_repo"]
+    assert batch_res["failed"] == {}

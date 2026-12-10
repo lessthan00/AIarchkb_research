@@ -93,7 +93,45 @@ def parse_paper_html(html: str, paper_id: str, base_url: str = "") -> ParsedPape
         heading_text = _clean_whitespace(heading.get_text(" ", strip=True)) if heading else sec_id
         heading_level = int(heading.name[1]) if heading and len(heading.name) == 2 else 2
 
-        # Replace <math> nodes FIRST with placeholders so:
+        # Unwrap LaTeXML equation tables (<table class="ltx_equation ...">) into clean
+        # display math blocks so markdownify never emits broken empty "| | | |" tables.
+        for eq_table in list(sec.find_all("table")):
+            tbl_cls = eq_table.get("class")
+            tbl_classes = " ".join(tbl_cls) if isinstance(tbl_cls, list) else str(tbl_cls or "")
+            if "ltx_equation" not in tbl_classes and "ltx_eqn_table" not in tbl_classes:
+                continue
+            row_blocks: list[str] = []
+            eq_rows = eq_table.find_all("tr") or [eq_table]
+            for row in eq_rows:
+                row_maths = list(row.find_all("math"))
+                if not row_maths:
+                    continue
+                parts: list[str] = []
+                for m_node in row_maths:
+                    eq_idx += 1
+                    eq_id = _unique_id(str(m_node.get("id", "")), "eq", eq_idx)
+                    alttext = str(m_node.get("alttext", "")).strip()
+                    eq_text = alttext or _clean_whitespace(m_node.get_text(" ", strip=True))
+                    anchors.append(
+                        Anchor(anchor_id=eq_id, kind="formula", title=eq_id, text=eq_text)
+                    )
+                    if eq_text:
+                        parts.append(eq_text)
+                if not parts:
+                    continue
+                combined = " ".join(parts)
+                tag_node = row.find(class_=re.compile(r"ltx_tag_equation"))
+                if tag_node is not None:
+                    tag_txt = _clean_whitespace(tag_node.get_text(" ", strip=True)).strip("()")
+                    if tag_txt:
+                        combined = f"{combined} \\tag{{{tag_txt}}}"
+                tok = f"KBMATHTOKEN{eq_idx}END"
+                math_placeholders[tok] = f"\n\n$$ {combined} $$\n\n"
+                row_blocks.append(tok)
+            if row_blocks:
+                eq_table.replace_with(NavigableString("\n\n" + "\n\n".join(row_blocks) + "\n\n"))
+
+        # Replace remaining <math> nodes FIRST with placeholders so:
         # 1) anchors.json gets clean LaTeX instead of split vertical MathML chars
         # 2) markdownify never escapes underscores '_' inside LaTeX into '\_'
         for math_node in list(sec.find_all("math")):

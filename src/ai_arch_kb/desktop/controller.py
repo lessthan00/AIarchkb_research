@@ -670,6 +670,48 @@ class DesktopController:
                 )
         return snapshots
 
+    def snapshot_all_paper_repos(self, code_only: bool = True) -> dict[str, Any]:
+        """Batch shallow-clone (--depth 1, code-only) GitHub repos from all imported papers."""
+        urls: list[str] = []
+        seen_urls: set[str] = set()
+        for pid in self.list_papers():
+            try:
+                meta_path = self.config.sources_dir / pid / "meta.json"
+                if not meta_path.exists():
+                    continue
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                for raw_url in meta.get("github_urls") or []:
+                    u = str(raw_url).strip().rstrip("/")
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        urls.append(u)
+            except Exception:
+                continue
+
+        existing_names = {str(s["repo_name"]).lower() for s in self.list_github_snapshots()}
+        succeeded: list[str] = []
+        skipped: list[str] = []
+        failed: dict[str, str] = {}
+
+        for url in urls:
+            repo_name = re.split(r"[/\\]", url.rstrip("/\\"))[-1].removesuffix(".git")
+            if repo_name.lower() in existing_names:
+                skipped.append(repo_name)
+                continue
+            try:
+                self.snapshot_repo(url, code_only=code_only)
+                succeeded.append(repo_name)
+                existing_names.add(repo_name.lower())
+            except Exception as exc:
+                failed[url] = str(exc)
+
+        return {
+            "total": len(urls),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+        }
+
     def validate_and_enqueue_claim(self, paper_id: str, claim: ClaimRecord) -> ValidationOutcome:
         anchors_file = self.config.sources_dir / paper_id / "anchors.json"
         if not anchors_file.exists():

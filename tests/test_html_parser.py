@@ -66,6 +66,7 @@ def test_parse_paper_html_preserves_unescaped_inline_and_display_latex() -> None
     assert r"\tau\_{RC}" not in parsed.markdown
     # Display equation in ltx_equation table uses $$...$$, inline uses $...$
     assert r"$$ \displaystyle\tau_{RC}\frac{dv(t)}{dt}=-v(t)+J(t) $$" in parsed.markdown
+    assert "| --- |" not in parsed.markdown
     assert r"$v(t)$" in parsed.markdown
     assert r"$\tau_{RC}$" in parsed.markdown
 
