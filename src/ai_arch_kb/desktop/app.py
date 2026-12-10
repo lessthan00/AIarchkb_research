@@ -1393,13 +1393,22 @@ def build_desktop_ui(controller: DesktopController) -> None:
                 with ui.row().classes("w-full items-center gap-3"):
                     q_input = ui.input("输入检索问题或架构术语").classes("flex-1")
                     pid_filter = ui.input("按 paper_id 过滤（可选）").classes("w-48")
-                    multihop_sw = ui.switch("开启 SAG2 多跳 (DeepSeek)", value=False)
+                    search_mode_in = ui.select(
+                        options={
+                            "bm25": "阶段 1: BM25（零成本）",
+                            "multihop": "SAG2 多跳 (DeepSeek)",
+                            "hybrid": "阶段 2: BM25 + Embedding 混合",
+                        },
+                        value="bm25",
+                        label="检索模式",
+                    ).classes("w-56")
                 results_box = ui.column().classes("w-full gap-2 mt-4")
 
                 async def do_search() -> None:
                     results_box.clear()
                     try:
-                        if multihop_sw.value:
+                        mode = str(search_mode_in.value or "bm25")
+                        if mode == "multihop":
                             res = await run.io_bound(
                                 controller.search_multihop,
                                 q_input.value,
@@ -1411,6 +1420,14 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                 f"多跳执行: {res.hops_executed} 跳 | "
                                 f"降级: {res.degraded_to_hop1} | 命中: {len(hits)} 条"
                             )
+                        elif mode == "hybrid":
+                            hits = await run.io_bound(
+                                controller.search_hybrid,
+                                q_input.value,
+                                10,
+                                pid_filter.value,
+                            )
+                            meta_line = f"阶段 2 混合检索（RRF + 本地缓存）命中: {len(hits)} 条"
                         else:
                             hits = controller.search_claims(
                                 q_input.value, paper_id=pid_filter.value
@@ -1527,12 +1544,77 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                     on_click=_make_exp,
                                 ).props("dense color=primary").classes("mt-2")
                             ui.notify("三档反方质询报告已生成并落盘", type="positive")
+                            refresh_history_reports()
                             refresh_header()
                         except Exception as exc:
                             challenge_status.text = f"质询生成失败: {exc}"
                             ui.notify(f"反方质询失败: {exc}", type="negative")
 
                     challenge_btn.on_click(do_challenge)
+
+                with ui.card().classes("w-full mt-4"):
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("历史三档反方质询报告（runtime/reports）").classes("font-semibold")
+
+                        def open_reports_dir() -> None:
+                            controller.config.reports_dir.mkdir(parents=True, exist_ok=True)
+                            if hasattr(os, "startfile"):
+                                os.startfile(str(controller.config.reports_dir))
+
+                        ui.button("打开报告目录 ↗", on_click=open_reports_dir).props("dense flat")
+
+                    with ui.row().classes("w-full items-center gap-3"):
+                        hist_report_sel = ui.select(
+                            options=[str(p) for p in controller.list_challenge_reports()],
+                            label="选择已落盘的历史质询报告",
+                        ).classes("flex-1")
+
+                        def do_exp_from_history() -> None:
+                            if not hist_report_sel.value:
+                                ui.notify("请先选择一份历史质询报告。", type="warning")
+                                return
+                            try:
+                                loaded = controller.load_challenge_report(
+                                    Path(str(hist_report_sel.value))
+                                )
+                                exp_p = controller.create_experiment_from_challenge(loaded)
+                                render_experiments()
+                                ui.notify(
+                                    f"已基于历史报告创建实验工作区：{exp_p}",
+                                    type="positive",
+                                )
+                            except Exception as exc:
+                                ui.notify(f"创建实验失败: {exc}", type="negative")
+
+                        ui.button(
+                            "基于历史报告建实验 (PLAN.md)",
+                            on_click=do_exp_from_history,
+                        ).props("dense color=primary")
+
+                    hist_report_view = ui.html(
+                        "<p class='text-xs text-slate-400'>选择一份历史报告以预览内容。</p>",
+                        sanitize=False,
+                    ).classes(
+                        "w-full max-h-80 overflow-y-auto bg-slate-900 p-3 rounded "
+                        "kb-selectable kb-math-view kb-math-target"
+                    )
+
+                    def on_hist_report_change(e: Any) -> None:
+                        if not e.value:
+                            return
+                        md_p = Path(str(e.value))
+                        if md_p.exists():
+                            hist_report_view.set_content(
+                                render_markdown_with_math_html(md_p.read_text(encoding="utf-8"))
+                            )
+
+                    def refresh_history_reports() -> None:
+                        hist_report_sel.options = [
+                            str(p) for p in controller.list_challenge_reports()
+                        ]
+                        hist_report_sel.update()
+
+                    hist_report_sel.on_value_change(on_hist_report_change)
 
             # --- Tab 5: Isolated Experiment Workspaces ---
             with ui.tab_panel(tab_exp):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -11,9 +12,79 @@ from typing import Any
 
 import lancedb
 import pyarrow as pa
+from lancedb.index import FTS
+from openai import OpenAI
 
+from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.schemas import ClaimRecord
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+class OpenAIEmbeddingClient:
+    """OpenAI-compatible Stage-2 embedding client with BudgetLedger pre-deduct."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "text-embedding-3-small",
+        base_url: str | None = None,
+        ledger: BudgetLedger | None = None,
+        estimated_cost_usd: float = 0.0005,
+        client: Any | None = None,
+    ) -> None:
+        self.model = model
+        self.ledger = ledger
+        self.estimated_cost_usd = estimated_cost_usd
+        if client is not None:
+            self.client: Any = client
+        elif base_url:
+            self.client = OpenAI(api_key=api_key, base_url=base_url)
+        else:
+            self.client = OpenAI(api_key=api_key)
+
+    def __call__(self, text: str) -> list[float]:
+        tx_id: str | None = None
+        if self.ledger is not None:
+            tx_id = self.ledger.pre_deduct(
+                model=self.model,
+                stage="stage2_embedding",
+                estimated_cost_usd=self.estimated_cost_usd,
+            )
+        try:
+            resp = self.client.embeddings.create(model=self.model, input=text)
+            vec = [float(x) for x in resp.data[0].embedding]
+            if self.ledger is not None and tx_id is not None:
+                usage: Any = getattr(resp, "usage", None)
+                in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                cost = (in_tok * 0.02) / 1_000_000.0
+                self.ledger.commit_usage(
+                    tx_id=tx_id,
+                    input_tokens=in_tok,
+                    output_tokens=0,
+                    actual_cost_usd=cost,
+                    model=self.model,
+                    stage="stage2_embedding",
+                )
+            return vec
+        except Exception:
+            if self.ledger is not None and tx_id is not None:
+                self.ledger.abort_transaction(
+                    tx_id=tx_id,
+                    model=self.model,
+                    stage="stage2_embedding",
+                )
+            raise
 
 
 class StoreMetadataMismatchError(RuntimeError):
@@ -191,7 +262,7 @@ class KnowledgeStore:
         else:
             table = db.create_table(self.TABLE_NAME, data=rows, schema=self._schema())
 
-        table.create_fts_index("search_text", replace=True, use_tantivy=False)
+        table.create_index("search_text", config=FTS(), replace=True)
         return len(claims)
 
     def search_bm25(
@@ -220,6 +291,74 @@ class KnowledgeStore:
 
         rows: list[dict[str, Any]] = search_builder.limit(limit).to_list()
         return [self._row_to_claim(r) for r in rows]
+
+    def list_claims(
+        self,
+        paper_id: str | None = None,
+        max_source_priority: int | None = None,
+    ) -> list[ClaimRecord]:
+        if not self.db_dir.exists():
+            return []
+        db = lancedb.connect(str(self.db_dir))
+        if not self._has_table(db):
+            return []
+        table = db.open_table(self.TABLE_NAME)
+        query_builder = table.search()
+        predicates: list[str] = []
+        if paper_id:
+            safe_paper_id = paper_id.replace("'", "''")
+            predicates.append(f"paper_id = '{safe_paper_id}'")
+        if max_source_priority is not None:
+            predicates.append(f"source_priority <= {int(max_source_priority)}")
+        if predicates:
+            query_builder = query_builder.where(" AND ".join(predicates))
+        rows: list[dict[str, Any]] = query_builder.limit(100_000).to_list()
+        return [self._row_to_claim(r) for r in rows]
+
+    def search_hybrid(
+        self,
+        query: str,
+        embed_fn: Callable[[str], list[float]],
+        cache: EmbeddingCache,
+        limit: int = 15,
+        paper_id: str | None = None,
+        max_source_priority: int | None = None,
+        rrf_k: int = 60,
+    ) -> list[ClaimRecord]:
+        """Stage-2 hybrid retrieval: Reciprocal Rank Fusion of BM25 + cached vector cosine."""
+        bm25_hits = self.search_bm25(
+            query=query,
+            limit=max(limit * 2, 20),
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+        )
+        all_claims = self.list_claims(paper_id=paper_id, max_source_priority=max_source_priority)
+        if not all_claims:
+            return []
+
+        q_vec = embed_fn(query)
+        scored_vec: list[tuple[float, ClaimRecord]] = []
+        for claim in all_claims:
+            c_vec = cache.get_or_compute(
+                paper_id=claim.paper_id,
+                chunk_text=self._build_search_text(claim),
+                embed_fn=embed_fn,
+            )
+            scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
+        scored_vec.sort(key=lambda pair: pair[0], reverse=True)
+        vec_hits = [claim for _score, claim in scored_vec[: max(limit * 2, 20)]]
+
+        rrf_scores: dict[str, float] = {}
+        claim_by_id: dict[str, ClaimRecord] = {}
+        for rank, claim in enumerate(bm25_hits, start=1):
+            claim_by_id[claim.claim_id] = claim
+            rrf_scores[claim.claim_id] = rrf_scores.get(claim.claim_id, 0.0) + 1.0 / (rrf_k + rank)
+        for rank, claim in enumerate(vec_hits, start=1):
+            claim_by_id[claim.claim_id] = claim
+            rrf_scores[claim.claim_id] = rrf_scores.get(claim.claim_id, 0.0) + 1.0 / (rrf_k + rank)
+
+        ranked_ids = sorted(rrf_scores, key=lambda cid: rrf_scores[cid], reverse=True)
+        return [claim_by_id[cid] for cid in ranked_ids[:limit]]
 
     def count(self) -> int:
         if not self.db_dir.exists():

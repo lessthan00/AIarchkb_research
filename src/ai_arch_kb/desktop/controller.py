@@ -62,7 +62,7 @@ from ai_arch_kb.schemas import (
     SavedChallengeReport,
     ValidationOutcome,
 )
-from ai_arch_kb.store.lancedb_store import KnowledgeStore
+from ai_arch_kb.store.lancedb_store import EmbeddingCache, KnowledgeStore, OpenAIEmbeddingClient
 from ai_arch_kb.workspace.manager import WorkspaceManager
 
 
@@ -907,6 +907,30 @@ class DesktopController:
             paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
         )
 
+    def search_hybrid(
+        self,
+        query: str,
+        limit: int = 10,
+        paper_id: str | None = None,
+    ) -> list[ClaimRecord]:
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY is required for Stage-2 hybrid embedding search.")
+        embedder = OpenAIEmbeddingClient(
+            api_key=api_key,
+            model=self.config.models.embedding_model,
+            base_url=os.environ.get("OPENAI_BASE_URL", "").strip() or None,
+            ledger=self.ledger,
+        )
+        cache = EmbeddingCache(self.config.embedding_cache_path)
+        return self.store.search_hybrid(
+            query=query,
+            embed_fn=embedder,
+            cache=cache,
+            limit=limit,
+            paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
+        )
+
     def search_multihop(
         self,
         query: str,
@@ -975,6 +999,12 @@ class DesktopController:
         if not self.config.reports_dir.exists():
             return []
         return sorted(self.config.reports_dir.glob("*.md"), reverse=True)
+
+    def load_challenge_report(self, report_path: Path) -> SavedChallengeReport:
+        json_path = report_path.with_suffix(".json")
+        if not json_path.exists():
+            raise FileNotFoundError(f"Matching JSON report not found: {json_path}")
+        return SavedChallengeReport.model_validate_json(json_path.read_text(encoding="utf-8"))
 
     def list_experiments(self) -> list[str]:
         if not self.config.workspace_root.exists():
