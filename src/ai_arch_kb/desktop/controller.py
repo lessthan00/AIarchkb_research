@@ -16,6 +16,12 @@ from ai_arch_kb.config import (
     read_api_settings,
     save_api_settings,
 )
+from ai_arch_kb.health import (
+    clean_boilerplate_snapshots as run_clean_boilerplate_snapshots,
+)
+from ai_arch_kb.health import (
+    run_kb_health_check,
+)
 from ai_arch_kb.ingest.arxiv_discovery import (
     DeepSeekArxivQueryPlanner,
     DiscoveryReport,
@@ -52,9 +58,13 @@ from ai_arch_kb.retrieval.challenger import (
 from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge, MultiHopRetriever
 from ai_arch_kb.schemas import (
     Anchor,
+    BoilerplateCleanupResult,
     ClaimRecord,
     CleanupReport,
+    CodeSearchHit,
+    ExperimentRunMetrics,
     ExtractionReport,
+    HealthCheckReport,
     MultiHopResult,
     ParsedPaper,
     ResourceSnapshot,
@@ -65,6 +75,10 @@ from ai_arch_kb.schemas import (
     ValidationOutcome,
 )
 from ai_arch_kb.store.lancedb_store import EmbeddingCache, KnowledgeStore, OpenAIEmbeddingClient
+from ai_arch_kb.workspace.code_search import (
+    format_code_reference_markdown,
+    search_code_snapshots,
+)
 from ai_arch_kb.workspace.manager import WorkspaceManager
 
 
@@ -1147,6 +1161,57 @@ class DesktopController:
     def cleanup_experiment(self, exp_id: str) -> CleanupReport:
         return self.workspace.cleanup_experiment(exp_id.strip())
 
+    def read_experiment_doc(self, exp_id: str, filename: str) -> str:
+        clean_name = filename.strip()
+        if clean_name not in ("PLAN.md", "summary.md"):
+            raise ValueError(f"Only PLAN.md and summary.md are supported; got: {filename}")
+        return self.workspace.read_experiment_doc(exp_id.strip(), clean_name)  # type: ignore[arg-type]
+
+    def write_experiment_doc(self, exp_id: str, filename: str, content: str) -> Path:
+        clean_name = filename.strip()
+        if clean_name not in ("PLAN.md", "summary.md"):
+            raise ValueError(f"Only PLAN.md and summary.md are supported; got: {filename}")
+        return self.workspace.write_experiment_doc(exp_id.strip(), clean_name, content)  # type: ignore[arg-type]
+
+    def list_experiment_scripts(self, exp_id: str) -> list[str]:
+        return self.workspace.list_experiment_scripts(exp_id.strip())
+
+    def run_experiment_script(
+        self,
+        exp_id: str,
+        script: str,
+        timeout_sec: float = 120.0,
+    ) -> ExperimentRunMetrics:
+        return self.workspace.run_experiment_script(
+            exp_id=exp_id.strip(),
+            script=script.strip(),
+            timeout_sec=timeout_sec,
+        )
+
+    def load_experiment_metrics(self, exp_id: str) -> ExperimentRunMetrics | None:
+        return self.workspace.load_experiment_metrics(exp_id.strip())
+
+    def compare_experiments(self, exp_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        return self.workspace.compare_experiments(exp_ids=exp_ids)
+
+    def run_health_check(self) -> HealthCheckReport:
+        return run_kb_health_check(
+            config=self.config,
+            store=self.store,
+            review_queue=self.review_queue,
+            summary_cache=self.summary_cache,
+        )
+
+    def clean_boilerplate_snapshots(
+        self,
+        clean_meta_urls: bool = True,
+    ) -> BoilerplateCleanupResult:
+        return run_clean_boilerplate_snapshots(
+            config=self.config,
+            permission_controller=self.permissions,
+            clean_meta_urls=clean_meta_urls,
+        )
+
     def create_experiment_from_challenge(
         self,
         saved_report: SavedChallengeReport,
@@ -1182,3 +1247,49 @@ class DesktopController:
         ]
         (exp_dir / "PLAN.md").write_text("\n".join(plan_lines), encoding="utf-8")
         return exp_dir
+
+    def search_code_snapshots(
+        self,
+        query: str,
+        repo_name: str | None = None,
+        mode: str = "keyword",
+        extensions: tuple[str, ...] | None = None,
+        context_lines: int = 3,
+        limit: int = 30,
+    ) -> list[CodeSearchHit]:
+        clean_mode = mode.strip().lower()
+        if clean_mode not in ("keyword", "symbol", "class", "def"):
+            raise ValueError(f"Unsupported code search mode: {mode}")
+        clean_repo = repo_name.strip() if repo_name and repo_name.strip() else None
+        return search_code_snapshots(
+            snapshots_dir=self.config.github_snapshots_dir,
+            query=query,
+            repo_name=clean_repo,
+            mode=clean_mode,  # type: ignore[arg-type]
+            extensions=extensions,
+            context_lines=context_lines,
+            limit=limit,
+        )
+
+    def append_code_reference_to_plan(self, exp_id: str, hit: CodeSearchHit) -> Path:
+        clean_id = exp_id.strip()
+        if "/" in clean_id or "\\" in clean_id or ".." in clean_id or not clean_id:
+            raise ValueError(f"Invalid experiment id: {exp_id}")
+        exp_dir = self.config.workspace_root / clean_id
+        if not exp_dir.exists() or not exp_dir.is_dir():
+            raise FileNotFoundError(f"Experiment workspace not found: {clean_id}")
+
+        plan_path = exp_dir / "PLAN.md"
+        existing = plan_path.read_text(encoding="utf-8") if plan_path.exists() else ""
+        ref_block = format_code_reference_markdown(hit)
+        if not existing.strip():
+            updated = f"# 实验计划：{clean_id}\n\n## 代码对照引用\n\n{ref_block}"
+        elif "## 代码对照引用" in existing:
+            updated = existing.rstrip() + "\n\n" + ref_block
+        else:
+            updated = existing.rstrip() + "\n\n## 代码对照引用\n\n" + ref_block
+
+        tmp = plan_path.with_suffix(".tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        os.replace(tmp, plan_path)
+        return plan_path

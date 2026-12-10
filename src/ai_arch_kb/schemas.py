@@ -168,3 +168,68 @@ class CleanupReport(BaseModel):
     removed_links: int
     removed_temp_paths: int
     preserved_files: list[str] = Field(default_factory=list)
+
+
+class CodeSearchHit(BaseModel):
+    repo_name: str
+    rel_path: str
+    line_number: int
+    match_line: str
+    snippet: str
+    symbol_kind: Literal["keyword", "class", "def"] = "keyword"
+    symbol_name: str = ""
+
+
+class ExperimentRunMetrics(BaseModel):
+    exp_id: str
+    script: str
+    timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    exit_code: int
+    timed_out: bool = False
+    duration_sec: float
+    cpu_thread_limit: int
+    timeout_sec: float
+    peak_rss_mb: float
+    final_rss_mb: float
+    custom_metrics: dict[str, float | int | str | bool] = Field(default_factory=dict)
+    stdout_tail: str = ""
+    stderr_tail: str = ""
+
+
+class BoilerplateSnapshotIssue(BaseModel):
+    repo_name: str
+    repo_url: str = ""
+    local_path: str
+    size_kb: float = 0.0
+    reason: str
+
+
+class PriorityFunnelRow(BaseModel):
+    priority: int
+    imported: int = 0
+    translated: int = 0
+    extracted: int = 0
+    indexed: int = 0
+    code_with_repo: int = 0
+    code_pulled: int = 0
+
+
+class HealthCheckReport(BaseModel):
+    generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    total_imported: int = 0
+    total_translated: int = 0
+    total_extracted: int = 0
+    total_indexed_papers: int = 0
+    total_indexed_claims: int = 0
+    total_papers_with_repo: int = 0
+    total_papers_code_pulled: int = 0
+    boilerplate_snapshots: list[BoilerplateSnapshotIssue] = Field(default_factory=list)
+    papers_with_boilerplate_meta_urls: list[str] = Field(default_factory=list)
+    funnel_by_priority: list[PriorityFunnelRow] = Field(default_factory=list)
+    next_action_papers: list[str] = Field(default_factory=list)
+
+
+class BoilerplateCleanupResult(BaseModel):
+    removed_snapshots: list[str] = Field(default_factory=list)
+    freed_kb: float = 0.0
+    cleaned_meta_papers: list[str] = Field(default_factory=list)

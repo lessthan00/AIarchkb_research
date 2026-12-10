@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
+from ai_arch_kb.health import clean_boilerplate_snapshots, run_kb_health_check
 from ai_arch_kb.ingest.arxiv_discovery import DeepSeekArxivQueryPlanner, discover_arxiv_papers
 from ai_arch_kb.ingest.arxiv_fetcher import (
     fetch_arxiv_html_paper,
@@ -20,6 +21,7 @@ from ai_arch_kb.ingest.arxiv_fetcher import (
     snapshot_github_repo,
 )
 from ai_arch_kb.ingest.extractor import ClaimExtractionPipeline, DeepSeekClaimExtractor
+from ai_arch_kb.ingest.paper_summary import PaperSummaryCache
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
@@ -31,6 +33,10 @@ from ai_arch_kb.retrieval.challenger import (
 from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge, MultiHopRetriever
 from ai_arch_kb.schemas import Anchor, ClaimRecord
 from ai_arch_kb.store.lancedb_store import KnowledgeStore
+from ai_arch_kb.workspace.code_search import (
+    format_code_reference_markdown,
+    search_code_snapshots,
+)
 from ai_arch_kb.workspace.manager import WorkspaceManager
 
 app = typer.Typer(
@@ -254,6 +260,58 @@ def cmd_snapshot_repo(
         name=name,
     )
     console.print(f"[green]Locked GitHub snapshot:[/green] {target}")
+
+
+@app.command("search-code")
+def cmd_search_code(
+    query: Annotated[str, typer.Argument(help="Keyword or symbol name (use '*' with symbol mode)")],
+    repo: Annotated[str | None, typer.Option("--repo", help="Filter to a single repo name")] = None,
+    mode: Annotated[str, typer.Option("--mode", help="keyword | symbol | class | def")] = "keyword",
+    limit: Annotated[int, typer.Option("--limit", help="Maximum hits to display")] = 20,
+    append_exp: Annotated[
+        str | None,
+        typer.Option("--append-exp", help="Optional experiment ID to append top hit to PLAN.md"),
+    ] = None,
+) -> None:
+    """Search locked code snapshots in readonly_chassis/github_snapshots."""
+    cfg, _perm, _store, _ledger = _ctx()
+    clean_mode = mode.strip().lower()
+    if clean_mode not in ("keyword", "symbol", "class", "def"):
+        raise typer.BadParameter("mode must be one of: keyword, symbol, class, def")
+
+    hits = search_code_snapshots(
+        snapshots_dir=cfg.github_snapshots_dir,
+        query=query,
+        repo_name=repo,
+        mode=clean_mode,  # type: ignore[arg-type]
+        limit=limit,
+    )
+    table = Table(title=f"Code Snapshot Hits ({len(hits)})")
+    table.add_column("Repo")
+    table.add_column("File:Line")
+    table.add_column("Kind")
+    table.add_column("Match")
+    for h in hits:
+        label = f"{h.symbol_kind}:{h.symbol_name}" if h.symbol_name else h.symbol_kind
+        table.add_row(h.repo_name, f"{h.rel_path}:{h.line_number}", label, h.match_line[:100])
+    console.print(table)
+
+    if append_exp and hits:
+        exp_dir = cfg.workspace_root / append_exp.strip()
+        if not exp_dir.exists():
+            console.print(f"[red]Experiment workspace not found: {append_exp}[/red]")
+            raise typer.Exit(code=1)
+        plan_path = exp_dir / "PLAN.md"
+        existing = plan_path.read_text(encoding="utf-8") if plan_path.exists() else ""
+        ref_md = format_code_reference_markdown(hits[0])
+        if "## 代码对照引用" in existing:
+            updated = existing.rstrip() + "\n\n" + ref_md
+        else:
+            updated = (existing.rstrip() + "\n\n" if existing.strip() else "") + (
+                "## 代码对照引用\n\n" + ref_md
+            )
+        plan_path.write_text(updated, encoding="utf-8")
+        console.print(f"[green]Appended top code reference to:[/green] {plan_path}")
 
 
 @app.command("validate-claims")
@@ -497,6 +555,148 @@ def cmd_exp_clean(
         f"[green]Cleaned {exp_id}:[/green] removed_links={report.removed_links}, "
         f"removed_temp={report.removed_temp_paths}"
     )
+
+
+@app.command("exp-run")
+def cmd_exp_run(
+    exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
+    script: Annotated[str, typer.Argument(help="Relative Python script inside the experiment")],
+    timeout: Annotated[float, typer.Option("--timeout", help="Timeout in seconds")] = 120.0,
+) -> None:
+    """Run an experiment script under 4-thread CPU guardrails and record metrics.json."""
+    cfg, _perm, _store, _ledger = _ctx()
+    mgr = WorkspaceManager(
+        workspace_root=cfg.workspace_root,
+        external_store_root=cfg.external_store_root,
+        max_threads=cfg.max_cpu_threads,
+    )
+    metrics = mgr.run_experiment_script(exp_id=exp_id, script=script, timeout_sec=timeout)
+    status_color = "green" if metrics.exit_code == 0 and not metrics.timed_out else "red"
+    console.print(
+        f"[{status_color}]Experiment {exp_id} ({metrics.script}) finished:[/{status_color}] "
+        f"exit={metrics.exit_code} | timed_out={metrics.timed_out} | "
+        f"duration={metrics.duration_sec}s | peak_rss={metrics.peak_rss_mb}MB | "
+        f"final_rss={metrics.final_rss_mb}MB"
+    )
+    if metrics.custom_metrics:
+        console.print(f"Custom metrics: {json.dumps(metrics.custom_metrics, ensure_ascii=False)}")
+
+
+@app.command("exp-compare")
+def cmd_exp_compare(
+    exp_ids: Annotated[
+        list[str] | None,
+        typer.Argument(help="Optional list of experiment IDs (defaults to all with metrics.json)"),
+    ] = None,
+) -> None:
+    """Compare recorded metrics.json across experiment workspaces."""
+    cfg, _perm, _store, _ledger = _ctx()
+    mgr = WorkspaceManager(
+        workspace_root=cfg.workspace_root,
+        external_store_root=cfg.external_store_root,
+        max_threads=cfg.max_cpu_threads,
+    )
+    rows = mgr.compare_experiments(exp_ids=exp_ids if exp_ids else None)
+    if not rows:
+        console.print("[yellow]No experiment metrics.json found to compare.[/yellow]")
+        return
+    base_cols = [
+        "exp_id",
+        "script",
+        "exit_code",
+        "duration_sec",
+        "peak_rss_mb",
+        "final_rss_mb",
+    ]
+    extra_cols = [
+        k
+        for k in rows[0]
+        if k not in set(base_cols) | {"timed_out", "cpu_thread_limit", "timestamp"}
+    ]
+    cols = base_cols + extra_cols
+    table = Table(title=f"Experiment Metrics Comparison ({len(rows)})")
+    for col in cols:
+        table.add_column(col, no_wrap=(col == "exp_id"))
+    for row in rows:
+        table.add_row(*(str(row.get(col, "")) for col in cols))
+    console.print(table)
+
+
+@app.command("health")
+def cmd_health(
+    clean_boilerplate: Annotated[
+        bool,
+        typer.Option(
+            "--clean-boilerplate",
+            help="Remove detected boilerplate snapshots (LaTeXML/html_feedback) & clean meta.json",
+        ),
+    ] = False,
+) -> None:
+    """Run KB health checkup: priority progress funnel + boilerplate snapshot diagnostics."""
+    cfg, perm, store, _ledger = _ctx()
+    queue = ReviewQueue(cfg.review_queue_path)
+    summary_cache = PaperSummaryCache(cfg.staging_dir / "paper_summaries.json")
+
+    if clean_boilerplate:
+        cleaned = clean_boilerplate_snapshots(cfg, perm, clean_meta_urls=True)
+        console.print(
+            f"[green]Cleaned boilerplate snapshots:[/green] "
+            f"removed={len(cleaned.removed_snapshots)} ({cleaned.freed_kb} KB) | "
+            f"cleaned_meta={len(cleaned.cleaned_meta_papers)}"
+        )
+
+    rep = run_kb_health_check(
+        config=cfg,
+        store=store,
+        review_queue=queue,
+        summary_cache=summary_cache,
+    )
+
+    funnel = Table(title="Knowledge Base Priority Progress Funnel")
+    funnel.add_column("Priority")
+    funnel.add_column("Imported")
+    funnel.add_column("Translated")
+    funnel.add_column("Extracted")
+    funnel.add_column("Indexed Papers")
+    funnel.add_column("Code Pulled / With Repo")
+    for row in rep.funnel_by_priority:
+        funnel.add_row(
+            f"P{row.priority}",
+            str(row.imported),
+            str(row.translated),
+            str(row.extracted),
+            str(row.indexed),
+            f"{row.code_pulled} / {row.code_with_repo}",
+        )
+    funnel.add_row(
+        "TOTAL",
+        str(rep.total_imported),
+        str(rep.total_translated),
+        str(rep.total_extracted),
+        f"{rep.total_indexed_papers} ({rep.total_indexed_claims} claims)",
+        f"{rep.total_papers_code_pulled} / {rep.total_papers_with_repo}",
+    )
+    console.print(funnel)
+
+    if rep.boilerplate_snapshots:
+        console.print(
+            f"[yellow]Detected {len(rep.boilerplate_snapshots)} boilerplate snapshots "
+            "(run with --clean-boilerplate to remove):[/yellow]"
+        )
+        for issue in rep.boilerplate_snapshots:
+            console.print(f"  - {issue.repo_name} ({issue.size_kb} KB): {issue.reason}")
+    else:
+        console.print("[green]No boilerplate code snapshots detected.[/green]")
+
+    if rep.papers_with_boilerplate_meta_urls:
+        console.print(
+            f"[yellow]Papers with legacy boilerplate URLs in meta.json:[/yellow] "
+            f"{len(rep.papers_with_boilerplate_meta_urls)}"
+        )
+    if rep.next_action_papers:
+        console.print(
+            "[cyan]Next priority papers to extract:[/cyan] " + ", ".join(rep.next_action_papers)
+        )
 
 
 @app.command("ledger")
