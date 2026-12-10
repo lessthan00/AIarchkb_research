@@ -139,6 +139,17 @@ def build_settings_tab(ctx: UIContext) -> None:
                     inputs["TIER3_API_KEY"].value = key
                     inputs["TIER3_BASE_URL"].value = url
                     inputs["TIER3_MODEL"].value = model
+                _sync_effective_role_inputs(
+                    force_all=False,
+                    prev_defaults=(
+                        prev_global["key"],
+                        prev_global["url"],
+                        prev_global["model"],
+                    ),
+                )
+                prev_global["key"] = key
+                prev_global["url"] = url
+                prev_global["model"] = model
                 ctx.emit("header", "overview")
                 ui.notify(f"已将 {model} ({url}) 应用并写入 {saved}", type="positive")
             except Exception as exc:
@@ -178,47 +189,100 @@ def build_settings_tab(ctx: UIContext) -> None:
             ).classes("w-48")
 
         ui.separator().classes("my-3")
-        ui.label("按任务独立覆盖配置（留空 = 自动复用上方全局默认）").classes(
-            "text-sm font-semibold text-amber-300"
+        ui.label(
+            "按任务独立覆盖配置（默认已自动填入上方全局默认配置，可直接查看或按需单独修改）"
+        ).classes("text-sm font-semibold text-amber-300")
+        prev_global: dict[str, str] = {
+            "key": api_cfg["DEEPSEEK_API_KEY"],
+            "url": api_cfg["DEEPSEEK_BASE_URL"],
+            "model": api_cfg["TIER1_MODEL"],
+        }
+        role_rows: tuple[tuple[str, str, str, str, bool], ...] = (
+            ("结论抽取", "EXTRACT_API_KEY", "EXTRACT_BASE_URL", "EXTRACT_MODEL", True),
+            ("全文翻译", "TRANSLATE_API_KEY", "TRANSLATE_BASE_URL", "TRANSLATE_MODEL", True),
+            ("AI 结论二审", "REVIEW_API_KEY", "REVIEW_BASE_URL", "REVIEW_MODEL", True),
+            ("arXiv 发现扩展", "DISCOVER_API_KEY", "DISCOVER_BASE_URL", "DISCOVER_MODEL", True),
+            ("SAG2 多跳检索", "MULTIHOP_API_KEY", "MULTIHOP_BASE_URL", "MULTIHOP_MODEL", True),
+            ("三档质询/代码生成", "TIER3_API_KEY", "TIER3_BASE_URL", "TIER3_MODEL", False),
+            ("阶段 2 向量嵌入", "OPENAI_API_KEY", "OPENAI_BASE_URL", "EMBEDDING_MODEL", False),
         )
-        role_rows: tuple[tuple[str, str, str, str], ...] = (
-            ("结论抽取", "EXTRACT_API_KEY", "EXTRACT_BASE_URL", "EXTRACT_MODEL"),
-            ("全文翻译", "TRANSLATE_API_KEY", "TRANSLATE_BASE_URL", "TRANSLATE_MODEL"),
-            ("AI 结论二审", "REVIEW_API_KEY", "REVIEW_BASE_URL", "REVIEW_MODEL"),
-            ("arXiv 发现扩展", "DISCOVER_API_KEY", "DISCOVER_BASE_URL", "DISCOVER_MODEL"),
-            ("SAG2 多跳检索", "MULTIHOP_API_KEY", "MULTIHOP_BASE_URL", "MULTIHOP_MODEL"),
-            ("三档质询/代码生成", "TIER3_API_KEY", "TIER3_BASE_URL", "TIER3_MODEL"),
-            ("阶段 2 向量嵌入", "OPENAI_API_KEY", "OPENAI_BASE_URL", "EMBEDDING_MODEL"),
-        )
-        for label, k_key, k_url, k_model in role_rows:
+        for label, k_key, k_url, k_model, uses_global_all in role_rows:
+            if uses_global_all or k_key == "TIER3_API_KEY":
+                init_key = api_cfg[k_key] or api_cfg["DEEPSEEK_API_KEY"]
+                init_url_val = api_cfg[k_url] or api_cfg["DEEPSEEK_BASE_URL"]
+                init_model_val = api_cfg[k_model] or api_cfg["TIER1_MODEL"]
+            else:
+                init_key = api_cfg[k_key]
+                init_url_val = api_cfg[k_url]
+                init_model_val = api_cfg[k_model]
+
             with ui.row().classes("w-full items-center gap-3 mt-1"):
                 ui.label(label).classes("w-32 text-xs font-semibold text-slate-200")
                 inputs[k_key] = ui.input(
-                    f"{k_key}（留空复用默认）",
-                    value=api_cfg[k_key],
+                    k_key,
+                    value=init_key,
                     password=True,
                     password_toggle_button=True,
                 ).classes("flex-1")
                 inputs[k_url] = ui.input(
-                    f"{k_url}",
-                    value=api_cfg[k_url],
+                    k_url,
+                    value=init_url_val,
                 ).classes("w-64")
                 inputs[k_model] = ui.input(
-                    f"{k_model}",
-                    value=api_cfg[k_model],
+                    k_model,
+                    value=init_model_val,
                 ).classes("w-48")
 
+        def _sync_effective_role_inputs(
+            *,
+            force_all: bool = False,
+            prev_defaults: tuple[str, str, str] | None = None,
+        ) -> None:
+            g_key = str(inputs["DEEPSEEK_API_KEY"].value or "").strip()
+            g_url = str(inputs["DEEPSEEK_BASE_URL"].value or "").strip()
+            g_model = str(inputs["TIER1_MODEL"].value or "").strip()
+            old_key, old_url, old_model = prev_defaults or ("", "", "")
+            for _lbl, k_key, k_url, k_model, uses_global_all in role_rows:
+                if not uses_global_all:
+                    if k_key == "TIER3_API_KEY":
+                        cur_t3_key = str(inputs[k_key].value or "").strip()
+                        if force_all or not cur_t3_key or cur_t3_key == old_key:
+                            inputs[k_key].value = g_key
+                    continue
+                cur_k = str(inputs[k_key].value or "").strip()
+                cur_u = str(inputs[k_url].value or "").strip()
+                cur_m = str(inputs[k_model].value or "").strip()
+                if force_all or not cur_k or cur_k == old_key:
+                    inputs[k_key].value = g_key
+                if force_all or not cur_u or cur_u == old_url:
+                    inputs[k_url].value = g_url
+                if force_all or not cur_m or cur_m == old_model:
+                    inputs[k_model].value = g_model
+
         def reset_overrides_to_default() -> None:
-            for _lbl, k_key, k_url, k_model in role_rows[:5]:
-                inputs[k_key].value = ""
-                inputs[k_url].value = ""
-                inputs[k_model].value = ""
-            ui.notify("已清空前 5 项独立覆盖（点击下方保存后统一复用全局默认）", type="info")
+            _sync_effective_role_inputs(force_all=True)
+            ui.notify("已将各任务同步为上方全局默认配置（点击保存即可写入 .env）", type="info")
 
         def save_api_cfg() -> None:
             try:
+                g_key = str(inputs["DEEPSEEK_API_KEY"].value or "").strip()
+                g_url = str(inputs["DEEPSEEK_BASE_URL"].value or "").strip()
+                g_model = str(inputs["TIER1_MODEL"].value or "").strip()
                 payload = {k: str(ctrl_in.value or "").strip() for k, ctrl_in in inputs.items()}
+                # Keep .env clean: store empty override when task matches global default
+                for _lbl, k_key, k_url, k_model, uses_global_all in role_rows:
+                    if not uses_global_all:
+                        continue
+                    if payload.get(k_key) == g_key:
+                        payload[k_key] = ""
+                    if payload.get(k_url) == g_url:
+                        payload[k_url] = ""
+                    if payload.get(k_model) == g_model:
+                        payload[k_model] = ""
                 saved = controller.update_api_settings(payload)
+                prev_global["key"] = g_key
+                prev_global["url"] = g_url
+                prev_global["model"] = g_model
                 ctx.emit("header", "overview")
                 ui.notify(f"全部 API 配置已写入 {saved} 并立即生效", type="positive")
             except Exception as exc:
@@ -227,6 +291,6 @@ def build_settings_tab(ctx: UIContext) -> None:
         with ui.row().classes("gap-2 mt-4"):
             ui.button("保存全部 API 配置到 .env", on_click=save_api_cfg).props("color=primary")
             ui.button(
-                "清空独立覆盖（统一复用全局默认）",
+                "全部同步为全局默认",
                 on_click=reset_overrides_to_default,
             ).props("flat")
