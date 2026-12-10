@@ -659,7 +659,7 @@ def build_papers_tab(ctx: UIContext) -> None:
             with ui.row().classes("gap-2"):
                 batch_extract_btn = ui.button("批量抽取 5 篇结论").props("dense color=accent")
                 batch_snap_btn = ui.button("一键拉取全部纯代码快照").props("dense color=teal")
-                batch_trans_btn = ui.button("批量翻译缺失中文简介").props("dense color=secondary")
+                batch_trans_btn = ui.button("批量全文翻译 (5 篇)").props("dense color=indigo")
                 batch_reparse_btn = ui.button("批量重解析").props("dense flat")
                 ui.button("刷新", on_click=lambda: render_paper_cards()).props("dense flat")
 
@@ -695,23 +695,27 @@ def build_papers_tab(ctx: UIContext) -> None:
 
         async def do_batch_translate() -> None:
             async def _task() -> None:
-                cards = controller.list_paper_cards()
-                missing = [str(c["paper_id"]) for c in cards if not c["zh_intro"]]
+                cards = controller.list_paper_cards(intro_filter="no_zh_full")
+                missing = [str(c["paper_id"]) for c in cards if not c.get("is_empty_stub")][:5]
                 if not missing:
-                    ui.notify("所有已导入论文均已有中文简介。", type="info")
+                    ui.notify("所有有效论文均已生成中文全文 (paper_zh.md)。", type="info")
                     return
                 done = 0
                 for idx, pid in enumerate(missing, start=1):
                     batch_progress_label.text = (
-                        f"正在翻译中文简介 {idx} / {len(missing)}（{pid}）..."
+                        f"正在全文翻译 {idx} / {len(missing)}（{pid} → paper_zh.md）..."
                     )
                     try:
-                        await run.io_bound(controller.translate_paper_intro, pid)
+                        await run.io_bound(
+                            controller.translate_paper_full, pid, None, False, 4500, None
+                        )
                         done += 1
                     except Exception as exc:
-                        ui.notify(f"翻译 {pid} 失败: {exc}", type="negative")
+                        ui.notify(f"全文翻译 {pid} 失败: {exc}", type="negative")
                         break
-                batch_progress_label.text = f"已完成 {done} / {len(missing)} 篇论文中文简介翻译"
+                batch_progress_label.text = (
+                    f"已完成 {done} / {len(missing)} 篇论文全文翻译并落盘 paper_zh.md"
+                )
                 ctx.emit("papers", "header", "overview")
                 ui.notify(batch_progress_label.text, type="positive")
 
@@ -747,13 +751,12 @@ def build_papers_tab(ctx: UIContext) -> None:
             ).classes("w-36")
             paper_intro_filter = ui.select(
                 options={
-                    "all": "全部中文状态",
+                    "all": "全部译文状态",
                     "zh_full": "已有中文全文",
-                    "translated": "已有中文简介",
-                    "untranslated": "待翻译简介",
+                    "no_zh_full": "待全文翻译",
                 },
                 value="all",
-                label="中文状态",
+                label="中文译文",
             ).classes("w-36")
             paper_snap_filter = ui.select(
                 options={
@@ -959,20 +962,32 @@ def build_papers_tab(ctx: UIContext) -> None:
                                     "dense color=positive"
                                 )
 
-                            if not card["zh_intro"]:
+                            if not card.get("has_zh_full"):
 
                                 async def _translate_one(target_pid: str = pid) -> None:
+                                    ui.notify(
+                                        f"正在全文翻译 {target_pid} 并存为 paper_zh.md...",
+                                        type="info",
+                                    )
                                     try:
                                         await run.io_bound(
-                                            controller.translate_paper_intro, target_pid
+                                            controller.translate_paper_full,
+                                            target_pid,
+                                            None,
+                                            False,
+                                            4500,
+                                            None,
                                         )
                                         ctx.emit("papers", "header", "overview")
-                                        ui.notify(f"{target_pid} 中文简介翻译完成", type="positive")
+                                        ui.notify(
+                                            f"{target_pid} 全文翻译完成，已存为 paper_zh.md",
+                                            type="positive",
+                                        )
                                     except Exception as exc:
-                                        ui.notify(f"翻译失败: {exc}", type="negative")
+                                        ui.notify(f"全文翻译失败: {exc}", type="negative")
 
-                                ui.button("翻译中文简介", on_click=_translate_one).props(
-                                    "dense color=secondary"
+                                ui.button("全文翻译", on_click=_translate_one).props(
+                                    "dense color=indigo"
                                 )
 
                             async def _extract_one(target_pid: str = pid) -> None:

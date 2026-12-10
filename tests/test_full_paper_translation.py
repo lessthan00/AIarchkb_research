@@ -126,8 +126,11 @@ def test_controller_translate_paper_full_saves_paper_zh_md_caches_and_filters(
     zh_file = cfg.sources_dir / "2502.00001" / "paper_zh.md"
     assert zh_file.exists()
     assert ctrl.read_paper_zh_markdown("2502.00001") == zh_md
-    assert ctrl.get_paper_card("2502.00001")["has_zh_full"] is True
+    card_after = ctrl.get_paper_card("2502.00001")
+    assert card_after["has_zh_full"] is True
+    assert card_after["zh_intro"] != ""
     assert len(ctrl.list_paper_cards(intro_filter="zh_full")) == 1
+    assert len(ctrl.list_paper_cards(intro_filter="no_zh_full")) == 0
 
     # Second call with force=False uses cached paper_zh.md (0 additional API calls)
     calls_before = stub.chunk_calls

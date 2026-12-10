@@ -170,7 +170,7 @@ def run_kb_health_check(
             funnel_map[priority] = row
 
         row.imported += 1
-        if summary_cache.get(pid):
+        if (pdir / "paper_zh.md").exists() or summary_cache.get(pid):
             row.translated += 1
         if pid in extracted_paper_ids:
             row.extracted += 1

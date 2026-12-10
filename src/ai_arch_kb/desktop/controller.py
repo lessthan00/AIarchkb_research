@@ -516,6 +516,8 @@ class DesktopController:
                 continue
             if intro_mode == "zh_full" and not card["has_zh_full"]:
                 continue
+            if intro_mode == "no_zh_full" and card["has_zh_full"]:
+                continue
             if snap_mode == "has_repo" and not card["github_urls"]:
                 continue
             if snap_mode == "pulled" and not card["has_code_snapshot"]:
@@ -689,6 +691,10 @@ class DesktopController:
             target_paths=[bundle_dir],
         ):
             zh_path.write_text(full_zh, encoding="utf-8")
+
+        zh_first = extract_first_paragraph(full_zh, max_chars=400)
+        if zh_first:
+            self.summary_cache.set(clean_id, zh_first)
         return full_zh
 
     def discover_arxiv_to_csv(
