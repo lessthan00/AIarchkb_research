@@ -14,8 +14,8 @@ from typing import Any
 import lancedb
 import pyarrow as pa
 from lancedb.index import FTS
-from openai import OpenAI
 
+from ai_arch_kb.config import create_openai_client
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.schemas import ClaimRecord, SearchHit, SearchResponse
@@ -51,10 +51,12 @@ class OpenAIEmbeddingClient:
         self.estimated_cost_usd = estimated_cost_usd
         if client is not None:
             self.client: Any = client
-        elif base_url:
-            self.client = OpenAI(api_key=api_key, base_url=base_url)
         else:
-            self.client = OpenAI(api_key=api_key)
+            self.client = create_openai_client(
+                api_key=api_key,
+                base_url=base_url,
+                is_embedding=True,
+            )
 
     def __call__(self, text: str) -> list[float]:
         tx_id: str | None = None

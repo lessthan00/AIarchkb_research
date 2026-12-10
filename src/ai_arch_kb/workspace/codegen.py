@@ -7,8 +7,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any
 
-from openai import OpenAI
-
+from ai_arch_kb.config import create_openai_client
 from ai_arch_kb.ledger import BudgetLedger
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
@@ -43,7 +42,9 @@ class DeepSeekExperimentCodegen(ExperimentCodegenProtocol):
         self.ledger = ledger
         self.estimated_cost_usd = estimated_cost_usd
         self.client: Any = (
-            client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
+            client
+            if client is not None
+            else create_openai_client(api_key=api_key, base_url=base_url)
         )
 
     def generate(self, exp_id: str, plan_markdown: str, max_threads: int = 4) -> str:

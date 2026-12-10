@@ -15,6 +15,7 @@ from ai_arch_kb.config import (
     PROVIDER_PRESETS,
     SystemConfig,
     build_provider_preset_settings,
+    create_openai_client,
     fetch_remote_models,
     probe_llm_endpoint,
     read_api_settings,
@@ -673,3 +674,11 @@ def test_llm_endpoint_connectivity_chat_embedding_and_errors(
     assert all(r.ok for r in results)
     # Only 4 unique network calls: flash (shared), glm-5.3, deepseek-v4-pro, embedding
     assert len(calls) == 4
+
+    # OpenCode endpoints auto-attach x-opencode-session header; embeddings rewrite /zen/go/v1
+    oc_client = create_openai_client("sk-oc", "https://opencode.ai/zen/go/v1")
+    assert "x-opencode-session" in oc_client.default_headers
+    oc_emb = create_openai_client("sk-oc", "https://opencode.ai/zen/go/v1", is_embedding=True)
+    assert "inference/go/openai/v1" in str(oc_emb.base_url)
+    ds_client = create_openai_client("sk-ds", "https://api.deepseek.com/v1")
+    assert "x-opencode-session" not in ds_client.default_headers

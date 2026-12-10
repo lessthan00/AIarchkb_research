@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import arxiv
-from openai import OpenAI
 from pydantic import BaseModel, Field
 
+from ai_arch_kb.config import create_openai_client
 from ai_arch_kb.ingest.arxiv_fetcher import CsvPaperRow, load_arxiv_csv
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.retrieval.multihop import validate_tier1_model
@@ -65,7 +65,9 @@ class DeepSeekArxivQueryPlanner:
         self.ledger = ledger
         self.estimated_cost_usd = estimated_cost_usd
         self.client: Any = (
-            client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
+            client
+            if client is not None
+            else create_openai_client(api_key=api_key, base_url=base_url)
         )
 
     def plan_queries(self, topic: str, max_queries: int = 3) -> ArxivQueryPlan:

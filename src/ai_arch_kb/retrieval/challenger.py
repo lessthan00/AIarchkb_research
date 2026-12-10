@@ -8,8 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
-
+from ai_arch_kb.config import create_openai_client
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.schemas import ChallengeReport, ClaimRecord, SavedChallengeReport
 
@@ -69,7 +68,9 @@ class DeepSeekChallengerClient:
         self.ledger = ledger
         self.estimated_cost_usd = estimated_cost_usd
         self.client: Any = (
-            client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
+            client
+            if client is not None
+            else create_openai_client(api_key=api_key, base_url=base_url)
         )
 
     def _is_reasoning_model(self) -> bool:

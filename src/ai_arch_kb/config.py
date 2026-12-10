@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,30 @@ from typing import Any
 import httpx
 from dotenv import dotenv_values, load_dotenv, set_key
 from openai import OpenAI
+
+_OPENCODE_SESSION_ID = f"ai-arch-kb-{uuid.uuid4().hex[:12]}"
+
+
+def create_openai_client(
+    api_key: str,
+    base_url: str | None = None,
+    timeout: float | None = None,
+    *,
+    is_embedding: bool = False,
+) -> OpenAI:
+    """Create an OpenAI SDK client, auto-attaching x-opencode-session for opencode.ai endpoints."""
+    clean_url = (base_url or "").strip() or None
+    if is_embedding and clean_url and clean_url.rstrip("/").lower().endswith("/zen/go/v1"):
+        clean_url = "https://opencode.ai/inference/go/openai/v1"
+    kwargs: dict[str, Any] = {"api_key": api_key}
+    if clean_url:
+        kwargs["base_url"] = clean_url
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if clean_url and "opencode.ai" in clean_url.lower():
+        kwargs["default_headers"] = {"x-opencode-session": _OPENCODE_SESSION_ID}
+    return OpenAI(**kwargs)
+
 
 API_SETTING_KEYS: tuple[str, ...] = (
     "OPENCODE_API_KEY",
@@ -113,10 +138,11 @@ def probe_llm_endpoint(
         active_client: Any = (
             client
             if client is not None
-            else OpenAI(
+            else create_openai_client(
                 api_key=clean_key,
                 base_url=clean_url or None,
                 timeout=timeout,
+                is_embedding=is_embedding,
             )
         )
         if is_embedding:
