@@ -24,6 +24,7 @@ from ai_arch_kb.ingest.arxiv_discovery import (
 from ai_arch_kb.ingest.arxiv_fetcher import (
     BatchIngestReport,
     fetch_arxiv_html_paper,
+    filter_paper_github_urls,
     ingest_arxiv_csv,
     load_arxiv_csv,
     save_source_bundle,
@@ -111,6 +112,7 @@ class DesktopController:
 
     def get_status(self) -> dict[str, Any]:
         snap = self.ledger.get_snapshot()
+        code_stats = self.get_code_snapshot_stats()
         return {
             "runtime_root": str(self.config.runtime_root),
             "external_store_root": str(self.config.external_store_root),
@@ -126,6 +128,10 @@ class DesktopController:
                 os.environ.get("TIER3_API_KEY", "").strip()
                 or os.environ.get("DEEPSEEK_API_KEY", "").strip()
             ),
+            "papers_with_repo": code_stats["papers_with_repo"],
+            "papers_pulled": code_stats["papers_pulled"],
+            "unique_repos": code_stats["unique_repos"],
+            "pulled_repos": code_stats["pulled_repos"],
         }
 
     def get_api_settings(self, env_path: Path | None = None) -> dict[str, str]:
@@ -369,6 +375,15 @@ class DesktopController:
         first_para = extract_first_paragraph(str(bundle["markdown"]))
         zh_intro = self.summary_cache.get(paper_id)
         warning_details = self.get_paper_warning_details(paper_id) if warnings else []
+        clean_gh_urls = filter_paper_github_urls(list(meta.get("github_urls") or []))
+        snap_map = {
+            str(s["repo_name"]).lower(): str(s["local_path"]) for s in self.list_github_snapshots()
+        }
+        pulled_paths: dict[str, str] = {}
+        for u in clean_gh_urls:
+            rname = re.split(r"[/\\]", u.rstrip("/\\"))[-1].removesuffix(".git").lower()
+            if rname in snap_map:
+                pulled_paths[u] = snap_map[rname]
         return {
             "paper_id": paper_id,
             "title": str(meta.get("title") or paper_id),
@@ -378,7 +393,9 @@ class DesktopController:
             "abs_url": abs_url,
             "html_url": html_url,
             "ar5iv_url": ar5iv_url,
-            "github_urls": list(meta.get("github_urls") or []),
+            "github_urls": clean_gh_urls,
+            "pulled_snapshot_paths": pulled_paths,
+            "has_code_snapshot": len(pulled_paths) > 0,
             "anchor_count": len(anchors),
             "warning_count": len(warnings),
             "warnings": warnings,
@@ -397,10 +414,12 @@ class DesktopController:
         review_filter: str = "all",
         intro_filter: str = "all",
         sort_by: str = "id_desc",
+        snapshot_filter: str = "all",
     ) -> list[dict[str, Any]]:
         needle = query.strip().lower()
         rev_mode = review_filter.strip().lower()
         intro_mode = intro_filter.strip().lower()
+        snap_mode = snapshot_filter.strip().lower()
         cards: list[dict[str, Any]] = []
         for pid in self.list_papers():
             try:
@@ -414,6 +433,12 @@ class DesktopController:
             if intro_mode == "translated" and not card["zh_intro"]:
                 continue
             if intro_mode == "untranslated" and card["zh_intro"]:
+                continue
+            if snap_mode == "has_repo" and not card["github_urls"]:
+                continue
+            if snap_mode == "pulled" and not card["has_code_snapshot"]:
+                continue
+            if snap_mode == "unpulled" and (not card["github_urls"] or card["has_code_snapshot"]):
                 continue
             if needle:
                 haystack = " ".join(
@@ -670,6 +695,43 @@ class DesktopController:
                 )
         return snapshots
 
+    def get_code_snapshot_stats(self) -> dict[str, Any]:
+        """Compute code-snapshot coverage across archived papers (excluding boilerplate URLs)."""
+        papers = self.list_papers()
+        snap_names = {str(s["repo_name"]).lower() for s in self.list_github_snapshots()}
+        papers_with_repo = 0
+        papers_pulled = 0
+        unique_repos: set[str] = set()
+        for pid in papers:
+            meta_path = self.config.sources_dir / pid / "meta.json"
+            if not meta_path.exists():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            clean_urls = filter_paper_github_urls(list(meta.get("github_urls") or []))
+            if not clean_urls:
+                continue
+            papers_with_repo += 1
+            paper_has_snap = False
+            for u in clean_urls:
+                rname = re.split(r"[/\\]", u.rstrip("/\\"))[-1].removesuffix(".git").lower()
+                unique_repos.add(rname)
+                if rname in snap_names:
+                    paper_has_snap = True
+            if paper_has_snap:
+                papers_pulled += 1
+        pulled_repos = len(unique_repos & snap_names)
+        return {
+            "papers_total": len(papers),
+            "papers_with_repo": papers_with_repo,
+            "papers_pulled": papers_pulled,
+            "unique_repos": len(unique_repos),
+            "pulled_repos": pulled_repos,
+            "total_snapshots_on_disk": len(snap_names),
+        }
+
     def snapshot_all_paper_repos(self, code_only: bool = True) -> dict[str, Any]:
         """Batch shallow-clone (--depth 1, code-only) GitHub repos from all imported papers."""
         urls: list[str] = []
@@ -680,10 +742,9 @@ class DesktopController:
                 if not meta_path.exists():
                     continue
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                for raw_url in meta.get("github_urls") or []:
-                    u = str(raw_url).strip().rstrip("/")
-                    if u and u not in seen_urls:
-                        seen_urls.add(u)
+                for u in filter_paper_github_urls(list(meta.get("github_urls") or [])):
+                    if u.lower() not in seen_urls:
+                        seen_urls.add(u.lower())
                         urls.append(u)
             except Exception:
                 continue
@@ -761,6 +822,78 @@ class DesktopController:
         with self.permissions.writable_scope(f"desktop approve {claim_id}"):
             self.store.upsert_claims([item.claim])
         return item
+
+    def reject_claim(self, claim_id: str) -> bool:
+        return self.review_queue.reject(claim_id)
+
+    def approve_clean_claims(
+        self,
+        paper_id: str | None = None,
+        reviewer_note: str = "Batch approved (no numeric/formula mismatches)",
+    ) -> list[str]:
+        """Batch-approve all pending claims that have zero numeric/formula mismatches."""
+        pid_filter = paper_id.strip() if paper_id and paper_id.strip() else None
+        targets: list[ClaimRecord] = []
+        approved_ids: list[str] = []
+        for item in self.review_queue.list_all():
+            if item.approved:
+                continue
+            if pid_filter and item.claim.paper_id != pid_filter:
+                continue
+            if item.validation.numeric_mismatches or item.validation.formula_mismatches:
+                continue
+            updated = self.review_queue.approve(item.claim.claim_id, reviewer_note=reviewer_note)
+            targets.append(updated.claim)
+            approved_ids.append(updated.claim.claim_id)
+        if targets:
+            with self.permissions.writable_scope(f"batch approve {len(targets)} clean claims"):
+                self.store.upsert_claims(targets)
+        return approved_ids
+
+    def batch_extract_claims(
+        self,
+        paper_ids: list[str] | None = None,
+        limit: int = 5,
+        max_claims_per_paper: int = 8,
+        skip_extracted: bool = True,
+        extractor: ClaimExtractorProtocol | None = None,
+    ) -> dict[str, Any]:
+        """Batch-extract candidate ClaimRecords across archived papers with error isolation."""
+        existing_pids = {i.claim.paper_id for i in self.review_queue.list_all()}
+        candidates = paper_ids if paper_ids is not None else self.list_papers()
+        selected: list[str] = []
+        skipped = 0
+        for pid in candidates:
+            if skip_extracted and pid in existing_pids:
+                skipped += 1
+                continue
+            selected.append(pid)
+            if limit > 0 and len(selected) >= limit:
+                break
+
+        queued_total = 0
+        rejected_total = 0
+        failed: dict[str, str] = {}
+        processed = 0
+        for pid in selected:
+            try:
+                rep = self.extract_claims_for_paper(
+                    paper_id=pid,
+                    max_claims=max_claims_per_paper,
+                    extractor=extractor,
+                )
+                processed += 1
+                queued_total += len(rep.queued_items)
+                rejected_total += len(rep.rejected_outcomes)
+            except Exception as exc:
+                failed[pid] = str(exc)
+        return {
+            "processed": processed,
+            "skipped": skipped,
+            "queued_total": queued_total,
+            "rejected_total": rejected_total,
+            "failed": failed,
+        }
 
     def search_claims(
         self,
@@ -856,3 +989,39 @@ class DesktopController:
 
     def cleanup_experiment(self, exp_id: str) -> CleanupReport:
         return self.workspace.cleanup_experiment(exp_id.strip())
+
+    def create_experiment_from_challenge(
+        self,
+        saved_report: SavedChallengeReport,
+        exp_id: str | None = None,
+    ) -> Path:
+        """Create an isolated experiment workspace pre-populated with PLAN.md from a challenge."""
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", saved_report.research_direction.strip()).strip("_")
+        stamp = datetime.now(UTC).strftime("%m%d_%H%M")
+        resolved_id = (exp_id or f"exp_{slug[:24].lower() or 'challenge'}_{stamp}").strip()
+        exp_dir = self.create_experiment(resolved_id)
+        self.snapshot_resources(resolved_id)
+
+        rep = saved_report.report
+        plan_lines = [
+            f"# 实验计划：{saved_report.research_direction}",
+            "",
+            f"- **来源质询报告**: `{saved_report.markdown_path}`",
+            f"- **引用证据 ID**: `{', '.join(rep.cited_claim_ids)}`",
+            "",
+            "## 1. 可行性评估（单机 CPU 约束）",
+            "",
+            rep.feasibility,
+            "",
+            "## 2. 必须验证的反方质询与规模边界风险",
+            "",
+            *[f"- [冲突] {c}" for c in rep.conflicts],
+            *[f"- [反方硬伤] {a}" for a in rep.counter_arguments],
+            "",
+            "## 3. 单机 CPU 小规模对照实验步骤",
+            "",
+            *[f"- [ ] {step}" for step in rep.small_scale_experiment_plan],
+            "",
+        ]
+        (exp_dir / "PLAN.md").write_text("\n".join(plan_lines), encoding="utf-8")
+        return exp_dir

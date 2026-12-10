@@ -186,8 +186,9 @@ def build_desktop_ui(controller: DesktopController) -> None:
                 "budget"
             ].text = f"今日预算: ${st['daily_spent_usd']:.4f} / ${st['daily_budget_usd']:.2f}"
             status_labels["claims"].text = (
-                f"论文: {st['paper_count']} | 已入库结论: {st['indexed_claims']} | "
-                f"待审阅: {st['pending_reviews']}"
+                f"论文: {st['paper_count']} | "
+                f"代码快照: {st['papers_pulled']}/{st['papers_with_repo']}篇 | "
+                f"已入库结论: {st['indexed_claims']} | 待审阅: {st['pending_reviews']}"
             )
 
         with ui.header().classes("items-center justify-between bg-slate-900 px-4 py-2"):
@@ -323,6 +324,9 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             f"`{st['external_store_root']}`\n"
                             f"- **DeepSeek 一档/二档 Key**: {ds_status}\n"
                             f"- **三档反方质询 Key**: {t3_status}\n"
+                            f"- **论文代码快照覆盖**: `{st['papers_pulled']} / "
+                            f"{st['papers_with_repo']}` 篇含真实 GitHub 仓库的论文已拉取"
+                            f"（仓库级：`{st['pulled_repos']} / {st['unique_repos']}`）\n"
                             f"- **今日 API 调用次数**: `{st['total_calls']}`"
                         )
 
@@ -708,6 +712,8 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                 )
                                 res = await run.io_bound(controller.snapshot_all_paper_repos, True)
                                 render_snapshots()
+                                render_paper_cards()
+                                refresh_header()
                                 msg = (
                                     f"纯代码快照批量完成：总计 {res['total']} | "
                                     f"新增 {len(res['succeeded'])} | "
@@ -719,6 +725,35 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                     type="positive" if not res["failed"] else "warning",
                                 )
 
+                            async def do_batch_extract_papers() -> None:
+                                ui.notify(
+                                    "正在批量抽取最多 5 篇未抽取论文的候选结论（一档模型）...",
+                                    type="info",
+                                )
+                                res = await run.io_bound(
+                                    controller.batch_extract_claims,
+                                    None,
+                                    5,
+                                    8,
+                                    True,
+                                )
+                                render_review_queue()
+                                refresh_header()
+                                msg = (
+                                    f"批量抽取完成：处理 {res['processed']} 篇 | "
+                                    f"跳过已抽取 {res['skipped']} 篇 | "
+                                    f"入审阅队列 {res['queued_total']} 条 | "
+                                    f"失败 {len(res['failed'])} 篇"
+                                )
+                                ui.notify(
+                                    msg,
+                                    type="positive" if not res["failed"] else "warning",
+                                )
+
+                            ui.button(
+                                "批量抽取 5 篇论文结论",
+                                on_click=do_batch_extract_papers,
+                            ).props("dense color=accent")
                             ui.button(
                                 "一键拉取全部论文纯代码快照",
                                 on_click=do_snapshot_all_papers,
@@ -751,7 +786,17 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             },
                             value="all",
                             label="中文简介",
-                        ).classes("w-40")
+                        ).classes("w-36")
+                        paper_snap_filter = ui.select(
+                            options={
+                                "all": "全部代码状态",
+                                "has_repo": "含官方代码仓",
+                                "pulled": "已拉取快照",
+                                "unpulled": "待拉取快照",
+                            },
+                            value="all",
+                            label="代码快照",
+                        ).classes("w-36")
                         paper_sort_in = ui.select(
                             options={
                                 "id_desc": "ID 倒序（最新）",
@@ -761,7 +806,7 @@ def build_desktop_ui(controller: DesktopController) -> None:
                             },
                             value="id_desc",
                             label="排序方式",
-                        ).classes("w-40")
+                        ).classes("w-36")
                         paper_count_label = ui.label("").classes("text-xs text-slate-400")
                     paper_cards_box = ui.column().classes("w-full gap-3 mt-2")
 
@@ -913,12 +958,14 @@ def build_desktop_ui(controller: DesktopController) -> None:
                         q_text = str(paper_search_in.value or "")
                         status_val = str(paper_status_filter.value or "all")
                         intro_val = str(paper_intro_filter.value or "all")
+                        snap_val = str(paper_snap_filter.value or "all")
                         sort_val = str(paper_sort_in.value or "id_desc")
                         cards = controller.list_paper_cards(
                             query=q_text,
                             review_filter=status_val,
                             intro_filter=intro_val,
                             sort_by=sort_val,
+                            snapshot_filter=snap_val,
                         )
                         paper_count_label.text = f"显示 {len(cards)} / 共 {total_count} 篇"
                         with paper_cards_box:
@@ -985,6 +1032,9 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                             str(card["ar5iv_url"]),
                                             new_tab=True,
                                         ).classes("text-slate-400")
+                                        pulled_paths: dict[str, str] = card.get(
+                                            "pulled_snapshot_paths", {}
+                                        )
                                         for gh_url in card["github_urls"][:2]:
                                             repo_short = str(gh_url).rstrip("/").split("/")[-1]
                                             ui.link(
@@ -993,36 +1043,54 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                                 new_tab=True,
                                             ).classes("text-emerald-400")
 
-                                            async def _snap_gh(
-                                                target_url: str = str(gh_url),
-                                            ) -> None:
-                                                ui.notify(
-                                                    f"正在浅克隆纯代码快照 (--depth 1): "
-                                                    f"{target_url} ...",
-                                                    type="info",
-                                                )
-                                                try:
-                                                    snap_dir = await run.io_bound(
-                                                        controller.snapshot_repo,
-                                                        target_url,
-                                                        None,
-                                                        True,
-                                                    )
-                                                    render_snapshots()
-                                                    ui.notify(
-                                                        f"纯代码快照已锁定：{snap_dir.name}",
-                                                        type="positive",
-                                                    )
-                                                except Exception as exc:
-                                                    ui.notify(
-                                                        f"拉取代码快照失败: {exc}",
-                                                        type="negative",
-                                                    )
+                                            if str(gh_url) in pulled_paths:
+                                                snap_local = pulled_paths[str(gh_url)]
+                                                ui.badge("已锁定代码快照", color="teal")
 
-                                            ui.button(
-                                                "拉取纯代码快照",
-                                                on_click=_snap_gh,
-                                            ).props("dense flat size=sm color=emerald")
+                                                def _open_card_snap(
+                                                    p_dir: str = snap_local,
+                                                ) -> None:
+                                                    if hasattr(os, "startfile"):
+                                                        os.startfile(p_dir)
+
+                                                ui.button(
+                                                    "打开源码 ↗",
+                                                    on_click=_open_card_snap,
+                                                ).props("dense flat size=sm")
+                                            else:
+
+                                                async def _snap_gh(
+                                                    target_url: str = str(gh_url),
+                                                ) -> None:
+                                                    ui.notify(
+                                                        f"正在浅克隆纯代码快照 (--depth 1): "
+                                                        f"{target_url} ...",
+                                                        type="info",
+                                                    )
+                                                    try:
+                                                        snap_dir = await run.io_bound(
+                                                            controller.snapshot_repo,
+                                                            target_url,
+                                                            None,
+                                                            True,
+                                                        )
+                                                        render_snapshots()
+                                                        render_paper_cards()
+                                                        refresh_header()
+                                                        ui.notify(
+                                                            f"纯代码快照已锁定：{snap_dir.name}",
+                                                            type="positive",
+                                                        )
+                                                    except Exception as exc:
+                                                        ui.notify(
+                                                            f"拉取代码快照失败: {exc}",
+                                                            type="negative",
+                                                        )
+
+                                                ui.button(
+                                                    "拉取纯代码快照",
+                                                    on_click=_snap_gh,
+                                                ).props("dense flat size=sm color=emerald")
 
                                     # Chinese first-paragraph summary or English snippet
                                     if card["zh_intro"]:
@@ -1205,6 +1273,7 @@ def build_desktop_ui(controller: DesktopController) -> None:
                     paper_search_in.on_value_change(lambda _e: render_paper_cards())
                     paper_status_filter.on_value_change(lambda _e: render_paper_cards())
                     paper_intro_filter.on_value_change(lambda _e: render_paper_cards())
+                    paper_snap_filter.on_value_change(lambda _e: render_paper_cards())
                     paper_sort_in.on_value_change(lambda _e: render_paper_cards())
 
                     def refresh_paper_selector() -> None:
@@ -1216,14 +1285,50 @@ def build_desktop_ui(controller: DesktopController) -> None:
 
             # --- Tab 3: Human Review Queue ---
             with ui.tab_panel(tab_review):
-                review_container = ui.column().classes("w-full gap-3")
+                with ui.row().classes("w-full items-center gap-3"):
+                    rev_pid_filter = ui.input("按 paper_id 筛选（可选）").classes("w-56")
+                    rev_status_filter = ui.select(
+                        options={
+                            "pending": "仅看：待人工确认",
+                            "all": "全部结论",
+                            "approved": "仅看：已过审入库",
+                        },
+                        value="pending",
+                        label="审阅状态",
+                    ).classes("w-44")
+
+                    def do_approve_clean() -> None:
+                        ids = controller.approve_clean_claims(
+                            paper_id=str(rev_pid_filter.value or "")
+                        )
+                        render_review_queue()
+                        refresh_header()
+                        ui.notify(
+                            f"已批量过审并入库 {len(ids)} 条无冲突结论",
+                            type="positive" if ids else "info",
+                        )
+
+                    ui.button("批量过审无冲突项", on_click=do_approve_clean).props("color=positive")
+                    ui.button("刷新审阅队列", on_click=lambda: render_review_queue()).props("flat")
+
+                review_container = ui.column().classes("w-full gap-3 mt-3")
 
                 def render_review_queue() -> None:
                     review_container.clear()
-                    items = controller.list_review_queue()
+                    pid_kw = str(rev_pid_filter.value or "").strip().lower()
+                    st_mode = str(rev_status_filter.value or "pending")
+                    items = []
+                    for item in controller.list_review_queue():
+                        if st_mode == "pending" and item.approved:
+                            continue
+                        if st_mode == "approved" and not item.approved:
+                            continue
+                        if pid_kw and pid_kw not in item.claim.paper_id.lower():
+                            continue
+                        items.append(item)
                     with review_container:
                         if not items:
-                            ui.label("当前审阅队列为空。").classes("text-slate-400")
+                            ui.label("当前筛选条件下审阅队列为空。").classes("text-slate-400")
                             return
                         for item in items:
                             c = item.claim
@@ -1250,18 +1355,35 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                         f"公式差异: {v.formula_mismatches}"
                                     ).classes("text-xs text-red-400")
                                 if not item.approved:
+                                    with ui.row().classes("gap-2 mt-1"):
 
-                                    def _approve(cid: str = c.claim_id) -> None:
-                                        controller.approve_claim(cid, reviewer_note="Desktop UI")
-                                        ui.notify(f"已过审并写入 LanceDB: {cid}", type="positive")
-                                        render_review_queue()
-                                        refresh_header()
+                                        def _approve(cid: str = c.claim_id) -> None:
+                                            controller.approve_claim(
+                                                cid, reviewer_note="Desktop UI"
+                                            )
+                                            ui.notify(
+                                                f"已过审并写入 LanceDB: {cid}", type="positive"
+                                            )
+                                            render_review_queue()
+                                            refresh_header()
 
-                                    ui.button("确认无误并入库", on_click=_approve).props(
-                                        "dense color=positive"
-                                    )
+                                        def _reject(cid: str = c.claim_id) -> None:
+                                            controller.reject_claim(cid)
+                                            ui.notify(
+                                                f"已驳回并移出审阅队列: {cid}", type="warning"
+                                            )
+                                            render_review_queue()
+                                            refresh_header()
 
-                ui.button("刷新审阅队列", on_click=render_review_queue).props("flat")
+                                        ui.button("确认无误并入库", on_click=_approve).props(
+                                            "dense color=positive"
+                                        )
+                                        ui.button("驳回并移出", on_click=_reject).props(
+                                            "dense flat color=negative"
+                                        )
+
+                rev_pid_filter.on_value_change(lambda _e: render_review_queue())
+                rev_status_filter.on_value_change(lambda _e: render_review_queue())
                 render_review_queue()
 
             # --- Tab 4: Search, SAG2 Multi-Hop & Tier-3 Adversarial Challenger ---
@@ -1386,6 +1508,24 @@ def build_desktop_ui(controller: DesktopController) -> None:
                                 ui.label(f"引用证据 ID：{', '.join(rep.cited_claim_ids)}").classes(
                                     "text-xs text-slate-400 mt-1"
                                 )
+
+                                def _make_exp(target_saved: Any = saved) -> None:
+                                    try:
+                                        exp_p = controller.create_experiment_from_challenge(
+                                            target_saved
+                                        )
+                                        render_experiments()
+                                        ui.notify(
+                                            f"已创建实验工作区并生成 PLAN.md：{exp_p}",
+                                            type="positive",
+                                        )
+                                    except Exception as exc:
+                                        ui.notify(f"创建实验失败: {exc}", type="negative")
+
+                                ui.button(
+                                    "基于此质询报告创建实验工作区 (PLAN.md)",
+                                    on_click=_make_exp,
+                                ).props("dense color=primary").classes("mt-2")
                             ui.notify("三档反方质询报告已生成并落盘", type="positive")
                             refresh_header()
                         except Exception as exc:

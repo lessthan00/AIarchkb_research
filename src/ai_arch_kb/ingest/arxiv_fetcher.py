@@ -10,7 +10,7 @@ import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -24,6 +24,30 @@ from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.schemas import PaperMeta, ParsedPaper
 
 _GITHUB_URL_RE = re.compile(r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_BOILERPLATE_GITHUB_MARKERS: tuple[str, ...] = (
+    "brucemiller/latexml",
+    "arxiv/html_feedback",
+    "arxiv/arxiv",
+    "dginev/ar5iv",
+    "mathjax/mathjax",
+)
+
+
+def filter_paper_github_urls(urls: Iterable[str]) -> list[str]:
+    """Deduplicate and strip arXiv/LaTeXML boilerplate GitHub URLs."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in urls:
+        u = str(raw).strip().rstrip(".,);]/")
+        if not u:
+            continue
+        low = u.lower()
+        if any(marker in low for marker in _BOILERPLATE_GITHUB_MARKERS):
+            continue
+        if low not in seen:
+            seen.add(low)
+            cleaned.append(u)
+    return cleaned
 
 
 class CsvPaperRow(BaseModel):
@@ -102,7 +126,7 @@ def save_source_bundle(
     )
     bundle_dir = sources_dir / paper_id
 
-    github_urls = sorted(set(_GITHUB_URL_RE.findall(html)))
+    github_urls = filter_paper_github_urls(_GITHUB_URL_RE.findall(html))
     paper_meta = meta or PaperMeta(
         paper_id=paper_id,
         title=parsed.title,
@@ -210,7 +234,7 @@ def fetch_arxiv_html_paper(
         published=entry.published.isoformat() if entry.published else "",
         abs_url=entry.entry_id,
         html_url=html_url,
-        github_urls=sorted(set(gh_candidates)),
+        github_urls=filter_paper_github_urls(gh_candidates),
         source_priority=source_priority,
     )
     return save_source_bundle(

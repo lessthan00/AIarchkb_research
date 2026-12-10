@@ -92,6 +92,14 @@ class ReviewQueue:
                 return item
         raise KeyError(f"Claim not found in review queue: {claim_id}")
 
+    def reject(self, claim_id: str) -> bool:
+        items = self._load()
+        kept = [i for i in items if i.claim.claim_id != claim_id]
+        if len(kept) == len(items):
+            return False
+        self._save(kept)
+        return True
+
     def list_all(self) -> list[ReviewItem]:
         return self._load()
 
