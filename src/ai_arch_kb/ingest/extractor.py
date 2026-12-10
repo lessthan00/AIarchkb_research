@@ -23,7 +23,7 @@ from ai_arch_kb.schemas import (
 )
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
-_MAX_MARKDOWN_CHARS = 28_000
+_MAX_MARKDOWN_CHARS = 60_000
 
 
 def _strip_json_fence(raw: str) -> str:
@@ -171,23 +171,36 @@ class DeepSeekClaimExtractor(ClaimExtractorProtocol):
         source_priority: int = 1,
         max_claims: int = 8,
     ) -> list[ClaimRecord]:
+        if anchors:
+            anchor_rule = (
+                "Every claim MUST cite an exact `source_anchor` from the provided anchor catalog. "
+            )
+            anchor_section = (
+                "VALID ANCHOR CATALOG (source_anchor MUST be one of these IDs):\n"
+                f"{_format_anchor_catalog(anchors)}\n\n"
+            )
+        else:
+            anchor_rule = (
+                "Set `source_anchor` to the concise section/table heading from the paper "
+                "(e.g. 'Section 4.1' or 'Table 2'). "
+            )
+            anchor_section = ""
+
         system_prompt = (
             "You are a rigorous AI-architecture paper claim extractor. "
             "Extract high-signal technical claims (principle, mechanism, assumption, result, "
-            "boundary) with exact numbers, formulas, and scale boundaries. "
-            "Every claim MUST cite an exact `source_anchor` from the provided anchor catalog. "
-            "Return ONLY valid JSON matching:\n"
+            "boundary) with exact numbers, formulas, and scale boundaries grounded strictly "
+            "in the full paper text. " + anchor_rule + "Return ONLY valid JSON matching:\n"
             '{"claims": [{"claim_id": "paper_id-c1", "paper_id": "...", '
             '"claim_type": "principle|mechanism|assumption|result|boundary", '
-            '"mechanism": "...", "result": "...", "source_anchor": "EXACT_ANCHOR_ID", '
+            '"mechanism": "...", "result": "...", "source_anchor": "SECTION_OR_ANCHOR", '
             '"scale_boundary": "...", "source_priority": 1}]}'
         )
         user_prompt = (
             f"paper_id: {paper_id}\n"
             f"title: {title}\n"
             f"max_claims: {max_claims}\n\n"
-            "VALID ANCHOR CATALOG (source_anchor MUST be one of these IDs):\n"
-            f"{_format_anchor_catalog(anchors)}\n\n"
+            f"{anchor_section}"
             "PAPER MARKDOWN:\n"
             f"{markdown[:_MAX_MARKDOWN_CHARS]}"
         )
@@ -258,20 +271,25 @@ class ClaimExtractionPipeline:
         self,
         bundle_dir: Path,
         max_claims: int = 8,
+        full_paper_mode: bool = False,
     ) -> ExtractionReport:
         md_path = bundle_dir / "paper.md"
         anchors_path = bundle_dir / "anchors.json"
         meta_path = bundle_dir / "meta.json"
-        if not md_path.exists() or not anchors_path.exists():
+        if not md_path.exists():
+            raise FileNotFoundError(f"paper.md not found in bundle: {bundle_dir}")
+        if not full_paper_mode and not anchors_path.exists():
             raise FileNotFoundError(
                 f"Incomplete archived paper bundle at {bundle_dir} "
                 "(requires paper.md and anchors.json)"
             )
 
         markdown = md_path.read_text(encoding="utf-8")
-        anchors = [
-            Anchor.model_validate(a) for a in json.loads(anchors_path.read_text(encoding="utf-8"))
-        ]
+        anchors = (
+            [Anchor.model_validate(a) for a in json.loads(anchors_path.read_text(encoding="utf-8"))]
+            if (not full_paper_mode and anchors_path.exists())
+            else []
+        )
         if meta_path.exists():
             meta = PaperMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
             paper_id = meta.paper_id
@@ -290,6 +308,20 @@ class ClaimExtractionPipeline:
             source_priority=source_priority,
             max_claims=max_claims,
         )
+
+        if full_paper_mode:
+            report = ExtractionReport(paper_id=paper_id, total_extracted=len(candidates))
+            for claim in candidates:
+                clean_claim = claim
+                if not clean_claim.source_anchor.strip():
+                    clean_claim = clean_claim.model_copy(update={"source_anchor": "paper.md"})
+                outcome = self.validator.validate_against_paper(clean_claim, markdown)
+                if outcome.accepted:
+                    item = self.review_queue.enqueue(clean_claim, outcome)
+                    report.queued_items.append(item)
+                else:
+                    report.rejected_outcomes.append(outcome)
+            return report
 
         queued_items: list[ReviewItem] = []
         rejected_pairs: list[tuple[ClaimRecord, ValidationOutcome]] = []

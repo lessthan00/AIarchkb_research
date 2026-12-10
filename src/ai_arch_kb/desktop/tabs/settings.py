@@ -134,14 +134,23 @@ def build_settings_tab(ctx: UIContext) -> None:
                     base_url_override=url,
                     apply_global=True,
                     apply_tier3=bool(apply_tier3_sw.value),
+                    apply_heterogeneous=True,
                 )
                 inputs["DEEPSEEK_API_KEY"].value = key
                 inputs["DEEPSEEK_BASE_URL"].value = url
                 inputs["TIER1_MODEL"].value = model
+                if pid.startswith("opencode_"):
+                    inputs["REVIEW_API_KEY"].value = key
+                    inputs["REVIEW_BASE_URL"].value = url
+                    inputs["REVIEW_MODEL"].value = (
+                        "glm-5.3" if model != "glm-5.3" else "kimi-k3.1-pro"
+                    )
                 if apply_tier3_sw.value:
                     inputs["TIER3_API_KEY"].value = key
                     inputs["TIER3_BASE_URL"].value = url
-                    inputs["TIER3_MODEL"].value = model
+                    inputs["TIER3_MODEL"].value = (
+                        "deepseek-v4-pro" if pid.startswith("opencode_") else model
+                    )
                 _sync_effective_role_inputs(
                     force_all=False,
                     prev_defaults=(

@@ -8,7 +8,6 @@ from typing import Any
 
 from nicegui import run, ui
 
-from ai_arch_kb.config import default_auto_approve_clean
 from ai_arch_kb.desktop.controller import TaskCancelledError
 from ai_arch_kb.desktop.ui_shared import (
     UIContext,
@@ -48,7 +47,7 @@ def build_papers_tab(ctx: UIContext) -> None:
                     max=20,
                     step=1,
                 ).classes("w-24")
-                reader_extract_btn = ui.button("一档抽取结论").props("dense color=accent")
+                reader_extract_btn = ui.button("抽取+AI二审入库").props("dense color=accent")
                 reader_zh_btn = ui.button("全文翻译").props("dense color=indigo")
                 reader_reparse_btn = ui.button("重新解析").props("dense color=secondary")
                 reader_refetch_btn = ui.button("重新拉取").props("dense color=teal")
@@ -215,25 +214,24 @@ def build_papers_tab(ctx: UIContext) -> None:
 
         async def _task() -> None:
             limit_val = max(1, int(max_claims_in.value or 8))
-            reader_status.text = f"正在调用一档模型抽取 {pid} 并执行锚点硬校验..."
+            ext_m, rev_m = controller.get_extract_review_models()
+            reader_status.text = (
+                f"正在基于 paper.md 全文抽取（{ext_m}）并用 {rev_m} 交叉二审入库 {pid}..."
+            )
             try:
-                rep = await run.io_bound(
-                    controller.extract_claims_for_paper,
-                    pid,
-                    limit_val,
-                    None,
-                    default_auto_approve_clean(),
-                )
+                res = await run.io_bound(controller.extract_and_audit_paper, pid, limit_val, True)
                 summary = (
-                    f"抽取完成：{pid} | 入审阅队列 {len(rep.queued_items)} 条 | "
-                    f"重抽 {rep.retried_count} 次 | 拒绝 {len(rep.rejected_outcomes)} 条"
+                    f"全文流水线完成：{pid} | 抽取 {res['extracted']} 条 | "
+                    f"二审过审入库 {len(res['approved'])} 条 | "
+                    f"驳回 {len(res['rejected'])} 条 | "
+                    f"待人工 {len(res['needs_human'])} 条"
                 )
                 reader_status.text = summary
                 ui.notify(summary, type="positive")
                 ctx.emit("review", "header", "overview")
             except Exception as exc:
-                reader_status.text = f"抽取失败: {exc}"
-                ui.notify(f"自动抽取失败: {exc}", type="negative")
+                reader_status.text = f"抽取/二审失败: {exc}"
+                ui.notify(f"抽取或二审失败: {exc}", type="negative")
 
         await run_with_button_loading(reader_extract_btn, _task)
 
@@ -667,7 +665,9 @@ def build_papers_tab(ctx: UIContext) -> None:
                 "font-semibold"
             )
             with ui.row().classes("gap-2"):
-                batch_extract_btn = ui.button("批量抽取未抽取论文").props("dense color=accent")
+                batch_extract_btn = ui.button("一键抽取 + AI 全文二审入库").props(
+                    "dense color=accent"
+                )
                 batch_snap_btn = ui.button("一键拉取全部纯代码快照").props("dense color=teal")
                 batch_trans_btn = ui.button("批量全文翻译未翻译论文").props("dense color=indigo")
                 batch_cancel_btn = ui.button("中止任务").props("dense color=negative")
@@ -719,31 +719,36 @@ def build_papers_tab(ctx: UIContext) -> None:
                         return
 
                     processed = 0
-                    queued_total = 0
+                    approved_total = 0
+                    rejected_total = 0
+                    human_total = 0
                     failed: dict[str, str] = {}
                     budget_stopped = False
                     user_cancelled = False
+                    ext_m, rev_m = controller.get_extract_review_models()
                     for idx, pid in enumerate(target_pids, start=1):
                         if cancel_ev.is_set():
                             user_cancelled = True
                             break
                         batch_progress_label.text = (
-                            f"正在抽取未抽取论文 {idx} / {len(target_pids)}（{pid}）..."
+                            f"全文双模型流水线 {idx} / {len(target_pids)}（{pid}）："
+                            f"{ext_m} 抽取 → {rev_m} 对照 paper.md 二审入库..."
                         )
                         try:
-                            rep = await run.io_bound(
-                                controller.extract_claims_for_paper,
+                            res = await run.io_bound(
+                                controller.extract_and_audit_paper,
                                 pid,
                                 8,
-                                None,
-                                default_auto_approve_clean(),
+                                True,
                             )
                             processed += 1
-                            queued_total += len(rep.queued_items)
+                            approved_total += len(res["approved"])
+                            rejected_total += len(res["rejected"])
+                            human_total += len(res["needs_human"])
                             ctx.emit("review", "header")
                         except BudgetExceededError as exc:
                             budget_stopped = True
-                            ui.notify(f"触发预算熔断，已停止继续抽取: {exc}", type="warning")
+                            ui.notify(f"触发预算熔断，已停止继续处理: {exc}", type="warning")
                             break
                         except Exception as exc:
                             failed[pid] = str(exc)
@@ -754,8 +759,9 @@ def build_papers_tab(ctx: UIContext) -> None:
                         else ("（触发预算上限已暂停）" if budget_stopped else "")
                     )
                     msg = (
-                        f"批量抽取完成{suffix}：处理 {processed} / {len(target_pids)} 篇 | "
-                        f"入审核队列 {queued_total} 条 | 失败 {len(failed)} 篇"
+                        f"一键抽取+AI二审完成{suffix}：处理 {processed} / {len(target_pids)} 篇 | "
+                        f"自动入库 {approved_total} 条 | 驳回 {rejected_total} 条 | "
+                        f"待人工 {human_total} 条 | 失败 {len(failed)} 篇"
                     )
                     batch_progress_label.text = msg
                     ctx.emit("review", "header", "overview")

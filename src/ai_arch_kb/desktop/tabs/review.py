@@ -17,10 +17,34 @@ def build_review_tab(ctx: UIContext) -> None:
     controller = ctx.controller
 
     ui.label(
-        "结论入库审核闸门：无冲突结论已自动过审入库（可在「API 与模型配置」切换开关）；"
-        "此队列仅聚焦处理有数值/公式冲突的待复核项"
-        "（AI 二审已开启 4 并发 + 断点续审，思考档位可在配置页调节）。"
+        "结论入库审核闸门：AI 交叉二审已升级为按论文批量读取真实全文 paper.md"
+        "（每篇 1 次请求 · 4 并发 · 断点续审），"
+        "告别碎片锚点误判；仅 AI 判定存疑的条目需人工复核。"
     ).classes("text-xs text-slate-400 mb-1")
+
+    model_pair_box = ui.row().classes("w-full items-center gap-2 mb-1")
+
+    def _render_model_pair_banner() -> None:
+        model_pair_box.clear()
+        ext_m, rev_m = controller.get_extract_review_models()
+        with model_pair_box:
+            if ext_m.lower() != rev_m.lower():
+                ui.badge(
+                    f"异构双模型就绪：提取 [{ext_m}]  ≠  全文二审 [{rev_m}]",
+                    color="positive",
+                ).props("outline")
+            else:
+                ui.badge(
+                    f"注意：当前提取与二审同为 [{ext_m}]，"
+                    "建议在 API 配置中为二审指定异构模型（如 glm-5.3）",
+                    color="warning",
+                ).props("outline")
+                ui.button(
+                    "去切换二审模型 →",
+                    on_click=lambda: ctx.navigate("settings"),
+                ).props("dense flat size=sm color=amber")
+
+    _render_model_pair_banner()
 
     with ui.row().classes("w-full items-center gap-3"):
         rev_pid_filter = (
@@ -37,9 +61,9 @@ def build_review_tab(ctx: UIContext) -> None:
             label="审阅状态",
         ).classes("w-48")
 
-        only_conflict_sw = ui.switch("仅 AI 审冲突项", value=True)
-        auto_apply_sw = ui.switch("AI 自动执行过审/驳回", value=False)
-        ai_audit_btn = ui.button("AI 交叉二审").props("dense color=indigo")
+        only_conflict_sw = ui.switch("仅审有差异项", value=False)
+        auto_apply_sw = ui.switch("AI 自动过审入库/驳回", value=True)
+        ai_audit_btn = ui.button("AI 全文交叉二审").props("dense color=indigo")
         cancel_audit_btn = ui.button("中止二审").props("dense flat color=negative")
         cancel_audit_btn.disable()
         ui.button("刷新", on_click=lambda: render_review_queue()).props("dense flat")
@@ -104,6 +128,7 @@ def build_review_tab(ctx: UIContext) -> None:
     ai_audit_btn.on_click(do_ai_audit)
 
     def render_review_queue() -> None:
+        _render_model_pair_banner()
         review_container.clear()
         reval = controller.revalidate_pending_review_queue()
         if reval["cleared_conflicts"] or reval["auto_approved"]:
@@ -206,7 +231,7 @@ def build_review_tab(ctx: UIContext) -> None:
                         with ui.column().classes(
                             "w-full bg-slate-950/70 border border-slate-800 rounded p-2 mt-1"
                         ):
-                            ui.label(f"原文锚点摘录 (#{c.source_anchor})：").classes(
+                            ui.label("论文原文匹配段落（paper.md）：").classes(
                                 "text-xs font-semibold text-slate-400"
                             )
                             ui.html(

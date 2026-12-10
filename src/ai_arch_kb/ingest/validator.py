@@ -12,6 +12,71 @@ from ai_arch_kb.schemas import Anchor, ClaimRecord, ReviewItem, ValidationOutcom
 
 _NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?(?:%|(?:[xX]|[KMBT])\b)?")
 _LATEX_FRAGMENT_RE = re.compile(r"\$([^$]+)\$")
+_WORD_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]{3,}|[\u4e00-\u9fff]{2,}")
+
+
+def extract_matching_paper_excerpts(
+    paper_markdown: str,
+    claim: ClaimRecord,
+    max_chars: int = 1200,
+) -> str:
+    """Locate the most relevant real paragraphs from paper.md for a ClaimRecord."""
+    if not paper_markdown.strip():
+        return ""
+
+    claim_text = f"{claim.mechanism} {claim.result} {claim.scale_boundary}"
+    claim_nums = set(_NUMBER_TOKEN_RE.findall(claim_text))
+    claim_words = {w.lower() for w in _WORD_TOKEN_RE.findall(claim_text)}
+    anchor_hint = claim.source_anchor.strip().lower()
+
+    blocks: list[tuple[str, str]] = []
+    current_heading = ""
+    for raw_block in re.split(r"\n\s*\n", paper_markdown):
+        blk = raw_block.strip()
+        if not blk:
+            continue
+        lines = blk.splitlines()
+        if lines[0].lstrip().startswith("#"):
+            current_heading = lines[0].lstrip("#").strip()
+            body = "\n".join(lines[1:]).strip()
+            if body:
+                blocks.append((current_heading, body))
+        else:
+            blocks.append((current_heading, blk))
+
+    if not blocks:
+        return paper_markdown.strip()[:max_chars]
+
+    scored: list[tuple[float, int, str, str]] = []
+    for idx, (heading, body) in enumerate(blocks):
+        if len(body) < 25:
+            continue
+        low_body = body.lower()
+        low_head = heading.lower()
+        body_nums = set(_NUMBER_TOKEN_RE.findall(body))
+        num_hits = len(claim_nums & body_nums)
+        word_hits = sum(1 for w in claim_words if w in low_body)
+        head_bonus = 3.0 if (anchor_hint and anchor_hint in low_head) else 0.0
+        score = num_hits * 4.0 + word_hits * 1.0 + head_bonus
+        if score > 0:
+            scored.append((score, idx, heading, body))
+
+    if not scored:
+        head, body = blocks[0]
+        prefix = f"[{head}]\n" if head else ""
+        return (prefix + body)[:max_chars]
+
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    chosen = sorted(scored[:3], key=lambda t: t[1])
+    parts: list[str] = []
+    used = 0
+    for _sc, _idx, heading, body in chosen:
+        entry = f"[{heading}]\n{body}" if heading else body
+        if used + len(entry) > max_chars and parts:
+            break
+        parts.append(entry[: max(200, max_chars - used)])
+        used += len(parts[-1]) + 2
+    return "\n\n".join(parts).strip()
 
 
 def _find_parent_section_anchor(anchor_id: str, anchors: list[Anchor]) -> Anchor | None:
@@ -119,6 +184,41 @@ class ClaimValidator:
             claim_id=claim.claim_id,
             accepted=True,
             source_excerpt=source_excerpt,
+            numeric_mismatches=numeric_mismatches,
+            formula_mismatches=formula_mismatches,
+        )
+
+    def validate_against_paper(
+        self,
+        claim: ClaimRecord,
+        paper_markdown: str,
+        max_excerpt_chars: int = 1200,
+    ) -> ValidationOutcome:
+        """Validate a claim directly against real paper.md full text (no anchor-snippet lock)."""
+        if not paper_markdown.strip():
+            return ValidationOutcome(
+                claim_id=claim.claim_id,
+                accepted=False,
+                rejection_reason="paper.md is empty; cannot validate claim against paper.",
+            )
+
+        claim_text = f"{claim.mechanism} {claim.result}"
+        claim_numbers = set(_NUMBER_TOKEN_RE.findall(claim_text))
+        paper_numbers = set(_NUMBER_TOKEN_RE.findall(paper_markdown))
+        numeric_mismatches = sorted(n for n in claim_numbers if n not in paper_numbers)
+
+        claim_formulas = set(_LATEX_FRAGMENT_RE.findall(claim_text))
+        formula_mismatches = sorted(f for f in claim_formulas if f not in paper_markdown)
+
+        excerpt = extract_matching_paper_excerpts(
+            paper_markdown,
+            claim,
+            max_chars=max_excerpt_chars,
+        )
+        return ValidationOutcome(
+            claim_id=claim.claim_id,
+            accepted=True,
+            source_excerpt=excerpt,
             numeric_mismatches=numeric_mismatches,
             formula_mismatches=formula_mismatches,
         )

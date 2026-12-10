@@ -252,6 +252,7 @@ def build_provider_preset_settings(
     apply_global: bool = True,
     apply_tier3: bool = False,
     apply_roles: list[str] | None = None,
+    apply_heterogeneous: bool = False,
 ) -> dict[str, str]:
     """Build .env setting overrides from a named provider preset (e.g. OpenCode Go/Zen)."""
     clean_id = preset_id.strip().lower()
@@ -276,7 +277,16 @@ def build_provider_preset_settings(
     if apply_tier3:
         payload["TIER3_API_KEY"] = resolved_key
         payload["TIER3_BASE_URL"] = resolved_url
-        payload["TIER3_MODEL"] = resolved_model
+        payload["TIER3_MODEL"] = (
+            "deepseek-v4-pro"
+            if (apply_heterogeneous and clean_id.startswith("opencode_"))
+            else resolved_model
+        )
+
+    if apply_heterogeneous and clean_id.startswith("opencode_"):
+        payload["REVIEW_API_KEY"] = resolved_key
+        payload["REVIEW_BASE_URL"] = resolved_url
+        payload["REVIEW_MODEL"] = "glm-5.3" if resolved_model != "glm-5.3" else "kimi-k3.1-pro"
 
     for role in apply_roles or []:
         r = role.strip().lower()

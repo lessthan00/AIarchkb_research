@@ -340,6 +340,7 @@ class DesktopController:
         apply_global: bool = True,
         apply_tier3: bool = True,
         apply_roles: list[str] | None = None,
+        apply_heterogeneous: bool = True,
         env_path: Path | None = None,
     ) -> Path:
         payload = build_provider_preset_settings(
@@ -350,8 +351,15 @@ class DesktopController:
             apply_global=apply_global,
             apply_tier3=apply_tier3,
             apply_roles=apply_roles,
+            apply_heterogeneous=apply_heterogeneous,
         )
         return self.update_api_settings(payload, env_path=env_path)
+
+    def get_extract_review_models(self) -> tuple[str, str]:
+        """Return (extract_model, review_model) currently active for heterogeneous cross-audit."""
+        ext_ep = resolve_llm_endpoint("extract", self.config)
+        rev_ep = resolve_llm_endpoint("review", self.config)
+        return ext_ep.model, rev_ep.model
 
     def get_ledger_breakdown(self, scope: str = "today") -> dict[str, Any]:
         return self.ledger.get_breakdown_summary(scope=scope)
@@ -1290,6 +1298,7 @@ class DesktopController:
         max_claims: int = 8,
         extractor: ClaimExtractorProtocol | None = None,
         auto_approve_clean: bool = False,
+        full_paper_mode: bool = False,
     ) -> ExtractionReport:
         clean_id = paper_id.strip()
         bundle_dir = self.config.sources_dir / clean_id
@@ -1316,13 +1325,62 @@ class DesktopController:
             validator=self.validator,
             review_queue=self.review_queue,
         )
-        report = pipeline.extract_from_bundle(bundle_dir=bundle_dir, max_claims=max_claims)
+        report = pipeline.extract_from_bundle(
+            bundle_dir=bundle_dir,
+            max_claims=max_claims,
+            full_paper_mode=full_paper_mode,
+        )
         if auto_approve_clean:
             self.approve_clean_claims(
                 paper_id=clean_id,
                 reviewer_note="Auto-approved (hard validation clean)",
             )
         return report
+
+    def extract_and_audit_paper(
+        self,
+        paper_id: str,
+        max_claims: int = 8,
+        auto_apply: bool = True,
+        extractor: ClaimExtractorProtocol | None = None,
+        auditor: ClaimAuditorProtocol | None = None,
+    ) -> dict[str, Any]:
+        """Full-paper pipeline: extract from paper.md -> heterogeneous AI full-paper audit -> KB."""
+        clean_id = paper_id.strip()
+        rep = self.extract_claims_for_paper(
+            paper_id=clean_id,
+            max_claims=max_claims,
+            extractor=extractor,
+            auto_approve_clean=False,
+            full_paper_mode=True,
+        )
+        if not rep.queued_items:
+            return {
+                "paper_id": clean_id,
+                "extracted": rep.total_extracted,
+                "audited": 0,
+                "approved": [],
+                "rejected": [],
+                "needs_human": [],
+                "failed": {},
+            }
+        audit_res = self.ai_audit_review_queue(
+            paper_id=clean_id,
+            only_conflicts=False,
+            auto_apply=auto_apply,
+            auditor=auditor,
+            skip_audited=False,
+            max_workers=1,
+        )
+        return {
+            "paper_id": clean_id,
+            "extracted": rep.total_extracted,
+            "audited": audit_res["audited"],
+            "approved": audit_res["approved"],
+            "rejected": audit_res["rejected"],
+            "needs_human": audit_res["needs_human"],
+            "failed": audit_res["failed"],
+        }
 
     def list_review_queue(self) -> list[ReviewItem]:
         return self.review_queue.list_all()
@@ -1445,55 +1503,143 @@ class DesktopController:
                 elif decision.verdict == "needs_human":
                     needs_human_ids.append(cid)
 
-        def _audit_one(item: ReviewItem) -> tuple[str, Any | None, str | None, bool]:
-            cid = item.claim.claim_id
-            if cancel_event is not None and cancel_event.is_set():
-                return cid, None, None, True
+        def _read_paper_md(pid: str) -> str:
+            md_p = self.config.sources_dir / pid / "paper.md"
+            if not md_p.exists():
+                return ""
             try:
-                dec = active_auditor.audit(item)
-                return cid, dec, None, False
-            except Exception as exc:
-                return cid, None, str(exc), False
+                return md_p.read_text(encoding="utf-8")
+            except OSError:
+                return ""
 
-        workers = max(1, int(max_workers))
-        if workers == 1 or total_candidates <= 1 or cancel_event is not None and workers == 1:
-            for idx, item in enumerate(candidates, start=1):
+        use_batch_api = (
+            type(active_auditor).audit_paper_batch is not ClaimAuditorProtocol.audit_paper_batch
+        )
+
+        if use_batch_api:
+            # Group by paper_id so each paper's full paper.md is sent ONCE for all its claims
+            grouped: dict[str, list[ReviewItem]] = {}
+            for item in candidates:
+                grouped.setdefault(item.claim.paper_id, []).append(item)
+            paper_groups = list(grouped.items())
+            total_groups = len(paper_groups)
+
+            def _audit_group(
+                group: tuple[str, list[ReviewItem]],
+            ) -> tuple[str, list[ReviewItem], dict[str, Any] | None, str | None, bool]:
+                pid, grp_items = group
                 if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                cid = item.claim.claim_id
-                if progress_cb is not None:
-                    progress_cb(idx, total_candidates, cid)
-                _, dec, err, was_cancelled = _audit_one(item)
-                if was_cancelled:
-                    cancelled = True
-                    break
-                if err is not None:
-                    failed[cid] = err
-                elif dec is not None:
-                    _apply_decision(cid, dec)
-        else:
-            done_idx = 0
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(_audit_one, item) for item in candidates]
-                for fut in as_completed(futures):
-                    if fut.cancelled():
-                        continue
-                    cid, dec, err, was_cancelled = fut.result()
+                    return pid, grp_items, None, None, True
+                try:
+                    paper_md = _read_paper_md(pid)
+                    dec_map = active_auditor.audit_paper_batch(grp_items, paper_md)
+                    return pid, grp_items, dec_map, None, False
+                except Exception as exc:
+                    return pid, grp_items, None, str(exc), False
+
+            workers = max(1, int(max_workers))
+            if workers == 1 or total_groups <= 1:
+                for g_idx, grp in enumerate(paper_groups, start=1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    pid, grp_items, dec_map, err, was_cancelled = _audit_group(grp)
                     if was_cancelled:
                         cancelled = True
-                        continue
-                    done_idx += 1
+                        break
+                    if progress_cb is not None:
+                        progress_cb(g_idx, total_groups, f"{pid} ({len(grp_items)} 条)")
+                    if err is not None:
+                        for it in grp_items:
+                            failed[it.claim.claim_id] = err
+                    elif dec_map is not None:
+                        for it in grp_items:
+                            cid = it.claim.claim_id
+                            dec = dec_map.get(cid)
+                            if dec is not None:
+                                _apply_decision(cid, dec)
+                            else:
+                                failed[cid] = "AI 批量返回中缺少该条结论的判定"
+            else:
+                done_g = 0
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_audit_group, grp) for grp in paper_groups]
+                    for fut in as_completed(futures):
+                        if fut.cancelled():
+                            continue
+                        pid, grp_items, dec_map, err, was_cancelled = fut.result()
+                        if was_cancelled:
+                            cancelled = True
+                            continue
+                        done_g += 1
+                        if err is not None:
+                            for it in grp_items:
+                                failed[it.claim.claim_id] = err
+                        elif dec_map is not None:
+                            for it in grp_items:
+                                cid = it.claim.claim_id
+                                dec = dec_map.get(cid)
+                                if dec is not None:
+                                    _apply_decision(cid, dec)
+                                else:
+                                    failed[cid] = "AI 批量返回中缺少该条结论的判定"
+                        if progress_cb is not None:
+                            progress_cb(done_g, total_groups, f"{pid} ({len(grp_items)} 条)")
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            for rem in futures:
+                                rem.cancel()
+        else:
+
+            def _audit_one(item: ReviewItem) -> tuple[str, Any | None, str | None, bool]:
+                cid = item.claim.claim_id
+                if cancel_event is not None and cancel_event.is_set():
+                    return cid, None, None, True
+                try:
+                    dec = active_auditor.audit(item)
+                    return cid, dec, None, False
+                except Exception as exc:
+                    return cid, None, str(exc), False
+
+            workers = max(1, int(max_workers))
+            if workers == 1 or total_candidates <= 1:
+                for idx, item in enumerate(candidates, start=1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    cid = item.claim.claim_id
+                    if progress_cb is not None:
+                        progress_cb(idx, total_candidates, cid)
+                    _, dec, err, was_cancelled = _audit_one(item)
+                    if was_cancelled:
+                        cancelled = True
+                        break
                     if err is not None:
                         failed[cid] = err
                     elif dec is not None:
                         _apply_decision(cid, dec)
-                    if progress_cb is not None:
-                        progress_cb(done_idx, total_candidates, cid)
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancelled = True
-                        for rem in futures:
-                            rem.cancel()
+            else:
+                done_idx = 0
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures_one = [pool.submit(_audit_one, item) for item in candidates]
+                    for fut_one in as_completed(futures_one):
+                        if fut_one.cancelled():
+                            continue
+                        cid, dec, err, was_cancelled = fut_one.result()
+                        if was_cancelled:
+                            cancelled = True
+                            continue
+                        done_idx += 1
+                        if err is not None:
+                            failed[cid] = err
+                        elif dec is not None:
+                            _apply_decision(cid, dec)
+                        if progress_cb is not None:
+                            progress_cb(done_idx, total_candidates, cid)
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            for rem_one in futures_one:
+                                rem_one.cancel()
 
         if to_upsert:
             with self.permissions.writable_scope(
@@ -1575,9 +1721,9 @@ class DesktopController:
         self,
         auto_approve_clean: bool | None = None,
     ) -> dict[str, int]:
-        """Re-validate pending review items with parent-section context expansion."""
+        """Re-validate pending review items directly against real paper.md full text."""
         items = self.review_queue.list_all()
-        anchors_cache: dict[str, list[Anchor]] = {}
+        md_cache: dict[str, str] = {}
         refreshed = 0
         cleared_conflicts = 0
         changed = False
@@ -1586,25 +1732,22 @@ class DesktopController:
             if item.approved:
                 continue
             pid = item.claim.paper_id
-            if pid not in anchors_cache:
-                af = self.config.sources_dir / pid / "anchors.json"
-                if af.exists():
+            if pid not in md_cache:
+                md_p = self.config.sources_dir / pid / "paper.md"
+                if md_p.exists():
                     try:
-                        anchors_cache[pid] = [
-                            Anchor.model_validate(a)
-                            for a in json.loads(af.read_text(encoding="utf-8"))
-                        ]
-                    except Exception:
-                        anchors_cache[pid] = []
+                        md_cache[pid] = md_p.read_text(encoding="utf-8")
+                    except OSError:
+                        md_cache[pid] = ""
                 else:
-                    anchors_cache[pid] = []
-            anchors = anchors_cache[pid]
-            if not anchors:
+                    md_cache[pid] = ""
+            paper_md = md_cache[pid]
+            if not paper_md.strip():
                 continue
             had_conflict = bool(
                 item.validation.numeric_mismatches or item.validation.formula_mismatches
             )
-            outcome = self.validator.validate(item.claim, anchors)
+            outcome = self.validator.validate_against_paper(item.claim, paper_md)
             if outcome.accepted and (
                 outcome.source_excerpt != item.validation.source_excerpt
                 or outcome.numeric_mismatches != item.validation.numeric_mismatches
@@ -1627,7 +1770,7 @@ class DesktopController:
         if should_auto:
             auto_approved = len(
                 self.approve_clean_claims(
-                    reviewer_note="Auto-approved (hard validation clean after context expansion)"
+                    reviewer_note="Auto-approved (hard validation clean against paper.md)"
                 )
             )
         return {
