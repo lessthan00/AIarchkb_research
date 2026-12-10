@@ -59,19 +59,15 @@ def build_papers_tab(ctx: UIContext) -> None:
         reader_status = ui.label("").classes("text-xs text-slate-300")
 
         with (
-            ui.column()
-            .style("flex: 1 1 auto; min-height: 0; overflow-y: auto;")
-            .classes("w-full gap-3 pr-1")
+            ui.element("div")
+            .style("flex: 1 1 auto; min-height: 0; overflow-y: auto; display: block;")
+            .classes("w-full pr-1")
         ):
-            reader_md_html = ui.html("", sanitize=False).classes(
-                "w-full min-h-[42vh] bg-slate-900 p-4 rounded "
-                "kb-selectable kb-math-view kb-math-target"
-            )
-            reader_warnings_box = ui.column().classes("w-full gap-2 kb-selectable")
+            reader_warnings_box = ui.column().classes("w-full gap-2 mb-3 kb-selectable")
             with ui.expansion(
                 "在线修复 Markdown 格式（修改错误公式/补全正文后保存并重新校验）",
                 value=False,
-            ).classes("w-full bg-slate-900/70 rounded") as reader_fix_exp:
+            ).classes("w-full bg-slate-900/70 rounded mb-3") as reader_fix_exp:
                 ui.label(
                     "格式规范：行内公式用成对 $...$，块级公式用 $$...$$，"
                     "普通美元金额写 USD 或 \\$。保存时自动临时解锁底盘并立即回锁。"
@@ -93,6 +89,11 @@ def build_papers_tab(ctx: UIContext) -> None:
                         "人工确认无误（放行）",
                         on_click=lambda: _confirm_reader_paper(),
                     ).props("color=positive")
+
+            reader_md_html = ui.html("", sanitize=False).classes(
+                "w-full bg-slate-900 p-4 rounded overflow-x-auto "
+                "kb-selectable kb-math-view kb-math-target"
+            )
 
     with delete_confirm_dialog, ui.card().classes("p-4 gap-3"):
         ui.label("确认删除该论文？").classes("text-base font-bold text-red-400")
