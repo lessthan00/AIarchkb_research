@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from nicegui import ui
+from nicegui import run, ui
 
 from ai_arch_kb.desktop.ui_shared import UIContext, open_local_path
 
@@ -42,13 +42,22 @@ def build_overview_tab(ctx: UIContext) -> None:
                 "默认保持只读锁定；仅在需要手动维护底盘时开启，入库与审阅操作会自动临时放权并回锁。"
             ).classes("text-xs text-slate-400")
 
-            def on_perm_toggle(e: Any) -> None:
-                controller.set_chassis_writable(bool(e.value), reason="desktop UI toggle")
-                ctx.emit("header")
-                ui.notify(
-                    "底盘已切换为可写" if e.value else "底盘已恢复只读保护",
-                    type="warning" if e.value else "positive",
-                )
+            async def on_perm_toggle(e: Any) -> None:
+                target_val = bool(e.value)
+                perm_switch.disable()
+                try:
+                    await run.io_bound(
+                        controller.set_chassis_writable,
+                        target_val,
+                        "desktop UI toggle",
+                    )
+                    ctx.emit("header")
+                    ui.notify(
+                        "底盘已切换为可写" if target_val else "底盘已恢复只读保护",
+                        type="warning" if target_val else "positive",
+                    )
+                finally:
+                    perm_switch.enable()
 
             perm_switch = ui.switch(
                 "解锁只读底盘（允许写入）",

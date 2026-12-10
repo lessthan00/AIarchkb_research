@@ -118,7 +118,7 @@ class DesktopController:
             max_threads=self.config.max_cpu_threads,
         )
 
-    def initialize_system(self) -> None:
+    def initialize_system(self, background_lock: bool = False) -> None:
         for folder in (
             self.config.sources_dir,
             self.config.github_snapshots_dir,
@@ -130,7 +130,10 @@ class DesktopController:
             self.config.external_store_root,
         ):
             folder.mkdir(parents=True, exist_ok=True)
-        self.permissions.ensure_locked("desktop init default read-only lock")
+        self.permissions.ensure_locked(
+            "desktop init default read-only lock",
+            background_os_chmod=background_lock,
+        )
         self.ledger.get_snapshot()
 
     def get_status(self) -> dict[str, Any]:

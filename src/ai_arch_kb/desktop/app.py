@@ -48,7 +48,7 @@ def build_desktop_ui(controller: DesktopController) -> None:
 
     @ui.page("/")
     def index_page() -> None:
-        controller.initialize_system()
+        controller.initialize_system(background_lock=True)
         ui.dark_mode(True)
         ui.add_head_html(katex_head_html)
 

@@ -98,10 +98,22 @@ class PermissionController:
         self._apply_os_mode(writable=False)
         self._write_state(writable=False, reason=reason)
 
-    def ensure_locked(self, reason: str = "default read-only lock") -> None:
-        """Lock chassis only if not already locked, skipping redundant full-tree chmod."""
+    def ensure_locked(
+        self,
+        reason: str = "default read-only lock",
+        background_os_chmod: bool = False,
+    ) -> None:
+        """Lock chassis only if not already locked, avoiding startup UI freezes."""
         self.chassis_root.mkdir(parents=True, exist_ok=True)
         if self._state_path.exists() and not self.is_writable():
+            return
+        if background_os_chmod:
+            self._write_state(writable=False, reason=reason)
+            threading.Thread(
+                target=self._apply_os_mode,
+                kwargs={"writable": False},
+                daemon=True,
+            ).start()
             return
         self.lock(reason=reason)
 
