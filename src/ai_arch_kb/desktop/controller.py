@@ -63,7 +63,7 @@ from ai_arch_kb.ingest.paper_summary import (
     split_markdown_for_translation,
 )
 from ai_arch_kb.ingest.reviewer import ClaimAuditorProtocol, DeepSeekClaimAuditor
-from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
+from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue, resolve_anchor_context
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.retrieval.challenger import (
@@ -1571,18 +1571,84 @@ class DesktopController:
             "cancelled": cancelled,
         }
 
-    def get_anchor_excerpt(self, paper_id: str, anchor_id: str, max_chars: int = 320) -> str:
+    def revalidate_pending_review_queue(
+        self,
+        auto_approve_clean: bool | None = None,
+    ) -> dict[str, int]:
+        """Re-validate pending review items with parent-section context expansion."""
+        items = self.review_queue.list_all()
+        anchors_cache: dict[str, list[Anchor]] = {}
+        refreshed = 0
+        cleared_conflicts = 0
+        changed = False
+
+        for item in items:
+            if item.approved:
+                continue
+            pid = item.claim.paper_id
+            if pid not in anchors_cache:
+                af = self.config.sources_dir / pid / "anchors.json"
+                if af.exists():
+                    try:
+                        anchors_cache[pid] = [
+                            Anchor.model_validate(a)
+                            for a in json.loads(af.read_text(encoding="utf-8"))
+                        ]
+                    except Exception:
+                        anchors_cache[pid] = []
+                else:
+                    anchors_cache[pid] = []
+            anchors = anchors_cache[pid]
+            if not anchors:
+                continue
+            had_conflict = bool(
+                item.validation.numeric_mismatches or item.validation.formula_mismatches
+            )
+            outcome = self.validator.validate(item.claim, anchors)
+            if outcome.accepted and (
+                outcome.source_excerpt != item.validation.source_excerpt
+                or outcome.numeric_mismatches != item.validation.numeric_mismatches
+                or outcome.formula_mismatches != item.validation.formula_mismatches
+            ):
+                item.validation = outcome
+                refreshed += 1
+                changed = True
+                now_conflict = bool(outcome.numeric_mismatches or outcome.formula_mismatches)
+                if had_conflict and not now_conflict:
+                    cleared_conflicts += 1
+
+        if changed:
+            self.review_queue._save(items)
+
+        should_auto = (
+            auto_approve_clean if auto_approve_clean is not None else default_auto_approve_clean()
+        )
+        auto_approved = 0
+        if should_auto:
+            auto_approved = len(
+                self.approve_clean_claims(
+                    reviewer_note="Auto-approved (hard validation clean after context expansion)"
+                )
+            )
+        return {
+            "refreshed": refreshed,
+            "cleared_conflicts": cleared_conflicts,
+            "auto_approved": auto_approved,
+        }
+
+    def get_anchor_excerpt(self, paper_id: str, anchor_id: str, max_chars: int = 900) -> str:
         anchors_file = self.config.sources_dir / paper_id / "anchors.json"
         if not anchors_file.exists():
             return ""
         try:
-            anchors = json.loads(anchors_file.read_text(encoding="utf-8"))
+            anchors = [
+                Anchor.model_validate(a)
+                for a in json.loads(anchors_file.read_text(encoding="utf-8"))
+            ]
         except Exception:
             return ""
-        for a in anchors:
-            if str(a.get("anchor_id", "")) == anchor_id:
-                return str(a.get("text", "")).strip()[:max_chars]
-        return ""
+        _full, excerpt = resolve_anchor_context(anchor_id, anchors, max_excerpt_chars=max_chars)
+        return excerpt
 
     def search_detailed(
         self,

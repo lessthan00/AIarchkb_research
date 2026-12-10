@@ -32,8 +32,10 @@ def _strip_json_fence(raw: str) -> str:
 
 
 def _format_anchor_catalog(anchors: list[Anchor]) -> str:
+    substantial = [a for a in anchors if a.kind != "formula" or len(a.text.strip()) >= 25]
+    selected = substantial if substantial else anchors
     lines: list[str] = []
-    for a in anchors:
+    for a in selected:
         snippet = a.text.replace("\n", " ").strip()[:180]
         lines.append(f"- {a.anchor_id} ({a.kind}): {a.title} | {snippet}")
     return "\n".join(lines) if lines else "(No anchors available)"

@@ -14,6 +14,82 @@ _NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?(?:%|(?:[xX]|[KMBT])\b)?")
 _LATEX_FRAGMENT_RE = re.compile(r"\$([^$]+)\$")
 
 
+def _find_parent_section_anchor(anchor_id: str, anchors: list[Anchor]) -> Anchor | None:
+    """Resolve enclosing parent section anchor for leaf LaTeXML anchors like S4.SS1.p3.m9."""
+    anchor_map = {a.anchor_id: a for a in anchors}
+    # 1. Walk dot-delimited LaTeXML hierarchy (S4.SS1.p3.m9 -> S4.SS1.p3 -> S4.SS1 -> S4)
+    parts = anchor_id.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        prefix = ".".join(parts[:end])
+        cand = anchor_map.get(prefix)
+        if cand is not None and len(cand.text.strip()) >= 80:
+            return cand
+
+    # 2. Fallback: nearest substantial section anchor in document order
+    idx_pos = next((i for i, a in enumerate(anchors) if a.anchor_id == anchor_id), -1)
+    if idx_pos >= 0:
+        best: Anchor | None = None
+        best_dist = 10**9
+        for i, cand in enumerate(anchors):
+            if cand.kind == "section" and len(cand.text.strip()) >= 80:
+                dist = abs(i - idx_pos)
+                if dist < best_dist:
+                    best_dist = dist
+                    best = cand
+        if best is not None:
+            return best
+    return None
+
+
+def resolve_anchor_context(
+    anchor_id: str,
+    anchors: list[Anchor],
+    max_excerpt_chars: int = 900,
+) -> tuple[str, str]:
+    """Return (full_validation_text, contextual_excerpt) for an anchor, expanding leaf nodes."""
+    anchor_map = {a.anchor_id: a for a in anchors}
+    anchor = anchor_map.get(anchor_id)
+    if anchor is None:
+        return "", ""
+
+    leaf_text = anchor.text.strip()
+    is_leaf = anchor.kind == "formula" or len(leaf_text) < 120
+    parent = _find_parent_section_anchor(anchor_id, anchors) if is_leaf else None
+
+    if parent is not None and parent.anchor_id != anchor.anchor_id:
+        parent_text = parent.text.strip()
+        full_text = f"{parent.title} {parent_text} {anchor.title} {leaf_text}"
+        # Center the excerpt window around the leaf token inside the parent section
+        window = max(200, max_excerpt_chars)
+        pos = parent_text.find(leaf_text) if leaf_text else -1
+        if pos >= 0:
+            half = window // 2
+            start = max(0, pos - half)
+            end = min(len(parent_text), start + window)
+            if end - start < window:
+                start = max(0, end - window)
+            snippet = parent_text[start:end].strip()
+            if start > 0:
+                snippet = "..." + snippet
+            if end < len(parent_text):
+                snippet = snippet + "..."
+        else:
+            snippet = parent_text[:window].strip()
+            if len(parent_text) > window:
+                snippet += "..."
+        header = f"[所属章节 #{parent.anchor_id}"
+        if parent.title.strip():
+            header += f" {parent.title.strip()}"
+        header += f" | 命中锚点: {leaf_text[:80]}]\n"
+        return full_text, header + snippet
+
+    full_text = f"{anchor.title} {leaf_text}"
+    excerpt = leaf_text[:max_excerpt_chars].strip()
+    if len(leaf_text) > max_excerpt_chars:
+        excerpt += "..."
+    return full_text, excerpt
+
+
 class ClaimValidator:
     """Enforces hard anchor existence and highlights numeric/formula discrepancies."""
 
@@ -29,8 +105,7 @@ class ClaimValidator:
                 ),
             )
 
-        anchor = anchor_map[claim.source_anchor]
-        source_text = f"{anchor.title} {anchor.text}"
+        source_text, source_excerpt = resolve_anchor_context(claim.source_anchor, anchors)
 
         claim_text = f"{claim.mechanism} {claim.result}"
         claim_numbers = set(_NUMBER_TOKEN_RE.findall(claim_text))
@@ -43,7 +118,7 @@ class ClaimValidator:
         return ValidationOutcome(
             claim_id=claim.claim_id,
             accepted=True,
-            source_excerpt=anchor.text[:500],
+            source_excerpt=source_excerpt,
             numeric_mismatches=numeric_mismatches,
             formula_mismatches=formula_mismatches,
         )

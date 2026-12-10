@@ -27,6 +27,7 @@ from ai_arch_kb.desktop.controller import DesktopController, TaskCancelledError
 from ai_arch_kb.ingest.extractor import ClaimExtractorProtocol
 from ai_arch_kb.ingest.paper_summary import FullPaperTranslatorProtocol
 from ai_arch_kb.ingest.reviewer import ClaimAuditorProtocol
+from ai_arch_kb.ingest.validator import ClaimValidator, resolve_anchor_context
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.retrieval.matrix import build_evidence_matrix_markdown
 from ai_arch_kb.schemas import (
@@ -811,3 +812,53 @@ def test_reasoning_effort_settings_and_auto_approve_clean_claims(
     )
     assert res2["audited"] == 0
     assert auditor.calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Leaf Anchor Context Expansion (LaTeXML .mN -> Parent Section) & Revalidate
+# ---------------------------------------------------------------------------
+
+
+def test_leaf_formula_anchor_expands_to_parent_section_context(
+    temp_runtime: Path,
+    temp_external_store: Path,
+) -> None:
+    anchors = [
+        Anchor(anchor_id="S4.SS1.p3.m3", kind="formula", title="", text="16"),
+        Anchor(anchor_id="S4.SS1.p3.m9", kind="formula", title="", text="256"),
+        Anchor(
+            anchor_id="S4.SS1",
+            kind="section",
+            title="4.1 Preprocessing and Model Architecture",
+            text=(
+                "The input to the neural network consists of an 84x84x4 image. "
+                "The first hidden layer convolves 16 filters of 8x8 with stride 4. "
+                "The second hidden layer convolves 32 filters of 4x4 with stride 2. "
+                "The final hidden layer is fully-connected and consists of 256 rectifier units. "
+                "The number of valid actions varied between 4 and 18 on the games we considered."
+            ),
+            level=2,
+        ),
+    ]
+
+    full_ctx, excerpt = resolve_anchor_context("S4.SS1.p3.m9", anchors)
+    assert "84x84x4" in full_ctx
+    assert "256 rectifier units" in excerpt
+    assert "S4.SS1" in excerpt
+
+    claim = ClaimRecord(
+        claim_id="1312.5602-c5",
+        paper_id="1312.5602",
+        claim_type="mechanism",
+        mechanism=(
+            "DQN: 84x84x4 input, 16 filters of 8x8 stride 4, 32 filters of 4x4 stride 2, 256 units."
+        ),
+        result="Valid actions varied between 4 and 18.",
+        source_anchor="S4.SS1.p3.m9",
+        scale_boundary="4 to 18 actions",
+    )
+    outcome = ClaimValidator().validate(claim, anchors)
+    assert outcome.accepted is True
+    assert outcome.numeric_mismatches == []
+    assert "256 rectifier units" in outcome.source_excerpt
+    assert len(outcome.source_excerpt) > 100

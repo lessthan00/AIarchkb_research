@@ -6,7 +6,6 @@ import threading
 
 from nicegui import run, ui
 
-from ai_arch_kb.config import default_auto_approve_clean
 from ai_arch_kb.desktop.ui_shared import (
     UIContext,
     render_markdown_with_math_html,
@@ -106,13 +105,14 @@ def build_review_tab(ctx: UIContext) -> None:
 
     def render_review_queue() -> None:
         review_container.clear()
-        if default_auto_approve_clean():
-            auto_ids = controller.approve_clean_claims(
-                reviewer_note="Auto-approved (hard validation clean)"
+        reval = controller.revalidate_pending_review_queue()
+        if reval["cleared_conflicts"] or reval["auto_approved"]:
+            ctx.emit("header", "overview")
+            ui.notify(
+                f"已按所属章节上下文重算摘录：消除误报冲突 {reval['cleared_conflicts']} 条，"
+                f"自动入库无冲突 {reval['auto_approved']} 条",
+                type="positive",
             )
-            if auto_ids:
-                ctx.emit("header", "overview")
-                ui.notify(f"已自动过审并入库 {len(auto_ids)} 条无冲突结论", type="positive")
         all_items = controller.list_review_queue()
         pending_all = [i for i in all_items if not i.approved]
         conflict_cnt = sum(
