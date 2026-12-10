@@ -290,3 +290,11 @@ class ReviewQueue:
 
     def list_approved(self) -> list[ReviewItem]:
         return [i for i in self._load() if i.approved]
+
+    def clear_all(self) -> int:
+        """Remove all items from the review queue and return the count removed."""
+        items = self._load()
+        count = len(items)
+        if count > 0 or self.queue_path.exists():
+            self._save([])
+        return count

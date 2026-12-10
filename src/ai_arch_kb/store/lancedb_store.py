@@ -273,6 +273,16 @@ class KnowledgeStore:
         table.create_index("search_text", config=FTS(), replace=True)
         return len(claims)
 
+    def clear_all_claims(self) -> int:
+        """Delete all indexed claims from LanceDB (requires writable chassis scope)."""
+        self.permission_controller.assert_writable("clear_all_claims")
+        db = self._connect()
+        if not self._has_table(db):
+            return 0
+        existing = self.count()
+        db.drop_table(self.TABLE_NAME)
+        return existing
+
     @staticmethod
     def _build_predicates(
         paper_id: str | None = None,

@@ -67,6 +67,45 @@ def build_review_tab(ctx: UIContext) -> None:
         cancel_audit_btn = ui.button("中止二审").props("dense flat color=negative")
         cancel_audit_btn.disable()
         ui.button("刷新", on_click=lambda: render_review_queue()).props("dense flat")
+        clear_kb_dialog = ui.dialog()
+        with clear_kb_dialog, ui.card().classes("p-4 gap-3 max-w-md"):
+            ui.label("确认清空已入库结论？").classes("text-base font-bold text-red-400")
+            ui.label(
+                "将清空 LanceDB 中全部已入库结论（不会删除任何已下载的论文原文、"
+                "中文全文或代码快照），方便用新的「全文双模型异构流水线」重新抽取与入库。"
+            ).classes("text-xs text-slate-300")
+            clear_queue_sw = ui.switch("同时清空审核队列（含待审与已审记录）", value=True)
+            with ui.row().classes("w-full justify-end gap-2 mt-1"):
+                ui.button("取消", on_click=clear_kb_dialog.close).props("flat")
+                confirm_clear_btn = ui.button("确认清空").props("color=negative")
+
+                async def _do_clear_kb() -> None:
+                    async def _task() -> None:
+                        try:
+                            res = await run.io_bound(
+                                controller.clear_claims_and_queue,
+                                bool(clear_queue_sw.value),
+                            )
+                            clear_kb_dialog.close()
+                            ctx.emit("review", "header", "overview", "papers")
+                            ui.notify(
+                                f"已清空：LanceDB 结论 {res['cleared_indexed']} 条，"
+                                f"审核队列 {res['cleared_queue']} 条（论文与代码快照已保留）",
+                                type="positive",
+                            )
+                        except Exception as exc:
+                            clear_kb_dialog.close()
+                            ui.notify(f"清空失败: {exc}", type="negative")
+
+                    await run_with_button_loading(confirm_clear_btn, _task)
+
+                confirm_clear_btn.on_click(_do_clear_kb)
+
+        ui.button(
+            "清空已入库结论",
+            icon="delete_sweep",
+            on_click=clear_kb_dialog.open,
+        ).props("dense flat color=negative")
 
     review_stats_label = ui.label("").classes("text-xs text-sky-300 mt-1")
     review_container = ui.column().classes("w-full gap-3 mt-2")

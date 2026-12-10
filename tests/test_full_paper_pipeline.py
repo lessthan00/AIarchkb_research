@@ -283,3 +283,40 @@ def test_opencode_go_preset_supports_heterogeneous_defaults() -> None:
     assert payload["TIER3_MODEL"] == "deepseek-v4-pro"
     assert payload["REVIEW_API_KEY"] == "sk-oc-go"
     assert payload["REVIEW_BASE_URL"] == "https://opencode.ai/zen/go/v1"
+
+
+def test_clear_claims_and_queue_preserves_archived_papers_and_relocks_chassis(
+    temp_runtime: Path,
+    temp_external_store: Path,
+    sample_html: str,
+) -> None:
+    cfg = SystemConfig(
+        runtime_root=temp_runtime,
+        external_store_root=temp_external_store,
+        max_cpu_threads=4,
+    )
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+    html_file = temp_runtime / "p.html"
+    html_file.write_text(sample_html, encoding="utf-8")
+    ctrl.ingest_local_html("1312.5602", html_file)
+    ctrl.save_edited_paper_markdown("1312.5602", _SAMPLE_FULL_PAPER_MD)
+
+    ctrl.extract_and_audit_paper(
+        paper_id="1312.5602",
+        auto_apply=True,
+        extractor=_FullPaperStubExtractor(),
+        auditor=_BatchStubAuditor(),
+    )
+    assert ctrl.get_status()["indexed_claims"] == 1
+    assert ctrl.get_status()["pending_reviews"] == 1
+
+    res = ctrl.clear_claims_and_queue(clear_queue=True)
+    assert res["cleared_indexed"] == 1
+    assert res["cleared_queue"] == 2
+    assert ctrl.get_status()["indexed_claims"] == 0
+    assert ctrl.get_status()["pending_reviews"] == 0
+    assert ctrl.list_review_queue() == []
+    # Archived paper bundle is untouched and chassis is automatically re-locked
+    assert ctrl.list_papers() == ["1312.5602"]
+    assert ctrl.permissions.is_writable() is False
