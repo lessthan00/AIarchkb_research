@@ -230,7 +230,7 @@ def build_papers_tab(ctx: UIContext) -> None:
         reader_title.text = f"[{target_pid}] {card['title']}"
         reader_status.text = (
             f"格式状态: {card['format_status']} | 锚点: {card['anchor_count']} | "
-            f"预警: {card['warning_count']}"
+            f"格式预警: {card['blocking_warning_count']}"
         )
         reader_md_html.set_content(render_markdown_with_math_html(str(bundle["markdown"])))
         reader_md_editor.value = str(bundle["markdown"])
@@ -771,7 +771,7 @@ def build_papers_tab(ctx: UIContext) -> None:
                                     ui.badge("格式已确认", color="teal")
                                 elif needs_review:
                                     ui.badge(
-                                        f"格式预警（{card['warning_count']} 条）",
+                                        f"格式预警（{card['blocking_warning_count']} 条）",
                                         color="negative",
                                     )
                                 else:

@@ -138,3 +138,36 @@ def test_desktop_app_preserves_public_exports_and_katex_html() -> None:
     html_out = desktop_app.render_markdown_with_math_html("Inline $x^2 + y^2$ and $$E = mc^2$$")
     assert "$x^2 + y^2$" in html_out
     assert "$$E = mc^2$$" in html_out
+
+
+def test_missing_figure_ref_does_not_trigger_needs_review(
+    temp_runtime: Path,
+    temp_external_store: Path,
+) -> None:
+    cfg = SystemConfig(
+        runtime_root=temp_runtime,
+        external_store_root=temp_external_store,
+        max_cpu_threads=4,
+    )
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+
+    # HTML that references Figure 2 without a <figure> tag, but has valid formulas and sections
+    html_only_fig_ref = (
+        "<html><body><article>"
+        "<h1 class='ltx_title_document'>Clean Paper With Fig Ref</h1>"
+        "<section id='sec-1'><h2>1 Introduction</h2>"
+        "<p>As shown in Figure 2, our method converges fast with $O(N)$ complexity.</p>"
+        "</section></article></body></html>"
+    )
+    f = temp_runtime / "fig_only.html"
+    f.write_text(html_only_fig_ref, encoding="utf-8")
+    parsed = ctrl.ingest_local_html("2608.13702", f)
+    assert any(w.code == "MISSING_FIGURE_REF" for w in parsed.warnings)
+
+    card = ctrl.get_paper_card("2608.13702")
+    assert card["blocking_warning_count"] == 0
+    assert card["needs_review"] is False
+    assert card["format_status"] == "格式没问题"
+    assert len(ctrl.list_paper_cards(review_filter="needs_review")) == 0
+    assert len(ctrl.list_paper_cards(review_filter="ok")) == 1

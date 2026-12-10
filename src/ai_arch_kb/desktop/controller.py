@@ -416,7 +416,8 @@ class DesktopController:
         active_reviews = reviews_map if reviews_map is not None else self._load_paper_reviews()
         review_info = active_reviews.get(paper_id, {})
         format_reviewed = bool(review_info.get("reviewed", False))
-        raw_needs_review = len(warnings) > 0 or len(anchors) == 0
+        blocking_warnings = [w for w in warnings if str(w.get("code", "")) != "MISSING_FIGURE_REF"]
+        raw_needs_review = len(blocking_warnings) > 0 or len(anchors) == 0
         needs_review = raw_needs_review and not format_reviewed
         if format_reviewed:
             format_status = "人工已确认"
@@ -427,7 +428,9 @@ class DesktopController:
         first_para = extract_first_paragraph(markdown)
         zh_intro = self.summary_cache.get(paper_id)
         warning_details = (
-            self._build_warning_details(warnings, anchors, markdown) if warnings else []
+            self._build_warning_details(blocking_warnings, anchors, markdown)
+            if blocking_warnings
+            else []
         )
         clean_gh_urls = filter_paper_github_urls(list(meta.get("github_urls") or []))
         active_snap_map = (
@@ -457,6 +460,7 @@ class DesktopController:
             "has_code_snapshot": len(pulled_paths) > 0,
             "anchor_count": len(anchors),
             "warning_count": len(warnings),
+            "blocking_warning_count": len(blocking_warnings),
             "warnings": warnings,
             "warning_details": warning_details,
             "format_reviewed": format_reviewed,
@@ -523,7 +527,7 @@ class DesktopController:
         elif sort_by == "title":
             cards.sort(key=lambda c: str(c["title"]).lower())
         elif sort_by == "warnings_desc":
-            cards.sort(key=lambda c: int(c["warning_count"]), reverse=True)
+            cards.sort(key=lambda c: int(c["blocking_warning_count"]), reverse=True)
         else:
             cards.sort(key=lambda c: str(c["paper_id"]))
         return cards
