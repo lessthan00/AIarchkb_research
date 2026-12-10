@@ -1,0 +1,232 @@
+"""Tab 6: Dedicated OpenCode.ai & per-task AI API key / model configuration."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from nicegui import run, ui
+
+from ai_arch_kb.config import PROVIDER_PRESETS
+from ai_arch_kb.desktop.ui_shared import UIContext, run_with_button_loading
+
+
+def build_settings_tab(ctx: UIContext) -> None:
+    controller = ctx.controller
+    api_cfg = controller.get_api_settings()
+    inputs: dict[str, Any] = {}
+
+    ui.label("AI API 与模型配置（OpenCode.ai / DeepSeek / 任意 OpenAI 兼容服务商）").classes(
+        "text-lg font-bold"
+    )
+    ui.label(
+        "所有配置保存在项目根目录 .env（已被 .gitignore 忽略，不会提交到 Git）。"
+        "你可以先用上方「OpenCode.ai 快速配置」一键启用 Go 套餐或 Zen 接口，"
+        "也可以在下方按任务单独覆盖 Key / Base URL / 模型。"
+    ).classes("text-xs text-slate-400")
+
+    # --- OpenCode.ai / Provider Quick Setup Card (Always Expanded & Topmost) ---
+    with ui.card().classes("w-full bg-slate-900/80 border border-sky-700/70 mt-2 p-4"):
+        ui.label("OpenCode.ai / 服务商快速配置（支持 Go 包月套餐与 Zen 按量接口）").classes(
+            "text-base font-semibold text-sky-300"
+        )
+        preset_options = {pid: p.label for pid, p in PROVIDER_PRESETS.items()}
+        init_url = api_cfg.get("OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1")
+        init_preset = "opencode_go"
+        if "/zen/v1" in init_url and "/go/" not in init_url:
+            init_preset = "opencode_zen"
+        elif "api.deepseek.com" in init_url:
+            init_preset = "deepseek_official"
+
+        with ui.row().classes("w-full items-center gap-3 mt-2"):
+            preset_sel = ui.select(
+                options=preset_options,
+                value=init_preset,
+                label="1. 选择服务商 / 套餐端点",
+            ).classes("w-72")
+            inputs["OPENCODE_API_KEY"] = ui.input(
+                "2. 填入 OpenCode / 服务商 API Key",
+                value=api_cfg.get("OPENCODE_API_KEY", ""),
+                password=True,
+                password_toggle_button=True,
+            ).classes("flex-1")
+            inputs["OPENCODE_BASE_URL"] = ui.input(
+                "接口 Base URL",
+                value=init_url or PROVIDER_PRESETS[init_preset].base_url,
+            ).classes("w-64")
+
+        init_models = list(PROVIDER_PRESETS[init_preset].models)
+        saved_oc_model = api_cfg.get("OPENCODE_MODEL", "").strip()
+        if saved_oc_model and saved_oc_model not in init_models:
+            init_models.insert(0, saved_oc_model)
+
+        with ui.row().classes("w-full items-center gap-3 mt-2"):
+            inputs["OPENCODE_MODEL"] = (
+                ui.select(
+                    options=init_models,
+                    value=saved_oc_model or init_models[0],
+                    label="3. 选择模型（可直接输入自定义模型 ID）",
+                    with_input=True,
+                )
+                .classes("w-80")
+                .props('new-value-mode="add-unique"')
+            )
+            fetch_models_btn = ui.button("在线拉取可用模型").props("dense color=secondary")
+            apply_tier3_sw = ui.switch("同步应用到三档质询 / AI 代码生成", value=True)
+            apply_preset_btn = ui.button("一键应用为全局默认并保存").props("color=primary")
+
+        def _on_preset_change(e: Any) -> None:
+            pid = str(e.value or "opencode_go")
+            preset = PROVIDER_PRESETS.get(pid)
+            if preset is None:
+                return
+            inputs["OPENCODE_BASE_URL"].value = preset.base_url
+            opts = list(preset.models)
+            inputs["OPENCODE_MODEL"].options = opts
+            inputs["OPENCODE_MODEL"].value = opts[0]
+            inputs["OPENCODE_MODEL"].update()
+
+        preset_sel.on_value_change(_on_preset_change)
+
+        async def do_fetch_models() -> None:
+            url = str(inputs["OPENCODE_BASE_URL"].value or "").strip()
+            key = str(inputs["OPENCODE_API_KEY"].value or "").strip()
+            if not url:
+                ui.notify("请先填写接口 Base URL。", type="warning")
+                return
+
+            async def _task() -> None:
+                try:
+                    remote = await run.io_bound(controller.fetch_provider_models, url, key)
+                    if not remote:
+                        ui.notify("接口未返回可用模型列表。", type="warning")
+                        return
+                    cur = str(inputs["OPENCODE_MODEL"].value or "").strip()
+                    merged = list(dict.fromkeys(([cur] if cur else []) + remote))
+                    inputs["OPENCODE_MODEL"].options = merged
+                    if not cur or cur not in merged:
+                        inputs["OPENCODE_MODEL"].value = merged[0]
+                    inputs["OPENCODE_MODEL"].update()
+                    ui.notify(f"已从 {url}/models 拉取 {len(remote)} 个可用模型。", type="positive")
+                except Exception as exc:
+                    ui.notify(f"拉取模型列表失败: {exc}", type="negative")
+
+            await run_with_button_loading(fetch_models_btn, _task)
+
+        def do_apply_preset() -> None:
+            pid = str(preset_sel.value or "opencode_go")
+            key = str(inputs["OPENCODE_API_KEY"].value or "").strip()
+            url = str(inputs["OPENCODE_BASE_URL"].value or "").strip()
+            model = str(inputs["OPENCODE_MODEL"].value or "").strip()
+            if not key:
+                ui.notify("请先填写 OpenCode / 服务商 API Key。", type="warning")
+                return
+            if not model:
+                ui.notify("请先选择或输入模型 ID。", type="warning")
+                return
+            try:
+                saved = controller.apply_provider_preset(
+                    preset_id=pid,
+                    api_key=key,
+                    model=model,
+                    base_url_override=url,
+                    apply_global=True,
+                    apply_tier3=bool(apply_tier3_sw.value),
+                )
+                inputs["DEEPSEEK_API_KEY"].value = key
+                inputs["DEEPSEEK_BASE_URL"].value = url
+                inputs["TIER1_MODEL"].value = model
+                if apply_tier3_sw.value:
+                    inputs["TIER3_API_KEY"].value = key
+                    inputs["TIER3_BASE_URL"].value = url
+                    inputs["TIER3_MODEL"].value = model
+                ctx.emit("header", "overview")
+                ui.notify(f"已将 {model} ({url}) 应用并写入 {saved}", type="positive")
+            except Exception as exc:
+                ui.notify(f"应用配置失败: {exc}", type="negative")
+
+        fetch_models_btn.on_click(do_fetch_models)
+        apply_preset_btn.on_click(do_apply_preset)
+
+    # --- Global Defaults & Budget Limits ---
+    with ui.card().classes("w-full bg-slate-900/70 mt-3 p-4"):
+        ui.label("全局默认配置与预算熔断（所有留空的独立任务均回退至此）").classes(
+            "text-sm font-semibold text-emerald-300"
+        )
+        with ui.row().classes("w-full gap-3 mt-1"):
+            inputs["DEEPSEEK_API_KEY"] = ui.input(
+                "全局默认 API Key (DEEPSEEK_API_KEY)",
+                value=api_cfg["DEEPSEEK_API_KEY"],
+                password=True,
+                password_toggle_button=True,
+            ).classes("flex-1")
+            inputs["DEEPSEEK_BASE_URL"] = ui.input(
+                "全局默认 Base URL",
+                value=api_cfg["DEEPSEEK_BASE_URL"],
+            ).classes("w-72")
+            inputs["TIER1_MODEL"] = ui.input(
+                "全局默认模型 (TIER1_MODEL)",
+                value=api_cfg["TIER1_MODEL"],
+            ).classes("w-52")
+        with ui.row().classes("w-full gap-3 mt-1"):
+            inputs["SINGLE_CALL_BUDGET_USD"] = ui.input(
+                "单次调用预算上限 (USD)",
+                value=api_cfg["SINGLE_CALL_BUDGET_USD"],
+            ).classes("w-48")
+            inputs["DAILY_BUDGET_USD"] = ui.input(
+                "单日总预算上限 (USD)",
+                value=api_cfg["DAILY_BUDGET_USD"],
+            ).classes("w-48")
+
+        ui.separator().classes("my-3")
+        ui.label("按任务独立覆盖配置（留空 = 自动复用上方全局默认）").classes(
+            "text-sm font-semibold text-amber-300"
+        )
+        role_rows: tuple[tuple[str, str, str, str], ...] = (
+            ("结论抽取", "EXTRACT_API_KEY", "EXTRACT_BASE_URL", "EXTRACT_MODEL"),
+            ("全文翻译", "TRANSLATE_API_KEY", "TRANSLATE_BASE_URL", "TRANSLATE_MODEL"),
+            ("AI 结论二审", "REVIEW_API_KEY", "REVIEW_BASE_URL", "REVIEW_MODEL"),
+            ("arXiv 发现扩展", "DISCOVER_API_KEY", "DISCOVER_BASE_URL", "DISCOVER_MODEL"),
+            ("SAG2 多跳检索", "MULTIHOP_API_KEY", "MULTIHOP_BASE_URL", "MULTIHOP_MODEL"),
+            ("三档质询/代码生成", "TIER3_API_KEY", "TIER3_BASE_URL", "TIER3_MODEL"),
+            ("阶段 2 向量嵌入", "OPENAI_API_KEY", "OPENAI_BASE_URL", "EMBEDDING_MODEL"),
+        )
+        for label, k_key, k_url, k_model in role_rows:
+            with ui.row().classes("w-full items-center gap-3 mt-1"):
+                ui.label(label).classes("w-32 text-xs font-semibold text-slate-200")
+                inputs[k_key] = ui.input(
+                    f"{k_key}（留空复用默认）",
+                    value=api_cfg[k_key],
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("flex-1")
+                inputs[k_url] = ui.input(
+                    f"{k_url}",
+                    value=api_cfg[k_url],
+                ).classes("w-64")
+                inputs[k_model] = ui.input(
+                    f"{k_model}",
+                    value=api_cfg[k_model],
+                ).classes("w-48")
+
+        def reset_overrides_to_default() -> None:
+            for _lbl, k_key, k_url, k_model in role_rows[:5]:
+                inputs[k_key].value = ""
+                inputs[k_url].value = ""
+                inputs[k_model].value = ""
+            ui.notify("已清空前 5 项独立覆盖（点击下方保存后统一复用全局默认）", type="info")
+
+        def save_api_cfg() -> None:
+            try:
+                payload = {k: str(ctrl_in.value or "").strip() for k, ctrl_in in inputs.items()}
+                saved = controller.update_api_settings(payload)
+                ctx.emit("header", "overview")
+                ui.notify(f"全部 API 配置已写入 {saved} 并立即生效", type="positive")
+            except Exception as exc:
+                ui.notify(f"保存配置失败: {exc}", type="negative")
+
+        with ui.row().classes("gap-2 mt-4"):
+            ui.button("保存全部 API 配置到 .env", on_click=save_api_cfg).props("color=primary")
+            ui.button(
+                "清空独立覆盖（统一复用全局默认）",
+                on_click=reset_overrides_to_default,
+            ).props("flat")

@@ -13,6 +13,7 @@ from ai_arch_kb.desktop.tabs.overview import build_overview_tab
 from ai_arch_kb.desktop.tabs.papers import build_papers_tab
 from ai_arch_kb.desktop.tabs.review import build_review_tab
 from ai_arch_kb.desktop.tabs.search import build_search_tab
+from ai_arch_kb.desktop.tabs.settings import build_settings_tab
 from ai_arch_kb.desktop.tabs.workspace import build_workspace_tab
 from ai_arch_kb.desktop.ui_shared import (
     UIContext,
@@ -34,6 +35,7 @@ _NAV_ITEMS: tuple[tuple[str, str, str, Callable[[UIContext], None]], ...] = (
     ("review", "结论入库审核", "fact_check", build_review_tab),
     ("search", "检索与反方质询", "travel_explore", build_search_tab),
     ("workspace", "实验与代码对照", "science", build_workspace_tab),
+    ("settings", "API 与模型配置", "tune", build_settings_tab),
 )
 
 
@@ -94,6 +96,11 @@ def build_desktop_ui(controller: DesktopController) -> None:
             with ui.row().classes("items-center gap-4"):
                 status_labels["claims"] = ui.label("").classes("text-xs text-slate-300")
                 status_labels["budget"] = ui.label("").classes("text-xs text-amber-300")
+                ui.button(
+                    "API 配置",
+                    icon="tune",
+                    on_click=lambda: switch_tab("settings"),
+                ).props("flat dense color=sky-3 size=sm")
                 ui.button("刷新", icon="refresh", on_click=_refresh_all_visible).props(
                     "flat dense color=white size=sm"
                 )
