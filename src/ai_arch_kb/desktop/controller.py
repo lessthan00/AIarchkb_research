@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from ai_arch_kb.ingest.arxiv_fetcher import (
     fetch_arxiv_html_paper,
     filter_paper_github_urls,
     ingest_arxiv_csv,
+    is_stub_markdown,
     load_arxiv_csv,
     save_source_bundle,
     snapshot_github_repo,
@@ -43,10 +45,13 @@ from ai_arch_kb.ingest.extractor import (
     DeepSeekClaimExtractor,
 )
 from ai_arch_kb.ingest.paper_summary import (
+    DeepSeekFullPaperTranslator,
     DeepSeekIntroTranslator,
+    FullPaperTranslatorProtocol,
     IntroTranslatorProtocol,
     PaperSummaryCache,
     extract_first_paragraph,
+    split_markdown_for_translation,
 )
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.ledger import BudgetLedger
@@ -417,10 +422,13 @@ class DesktopController:
         review_info = active_reviews.get(paper_id, {})
         format_reviewed = bool(review_info.get("reviewed", False))
         blocking_warnings = [w for w in warnings if str(w.get("code", "")) != "MISSING_FIGURE_REF"]
-        raw_needs_review = len(blocking_warnings) > 0 or len(anchors) == 0
+        is_empty_stub, stub_reason = is_stub_markdown(markdown, len(anchors))
+        raw_needs_review = len(blocking_warnings) > 0 or len(anchors) == 0 or is_empty_stub
         needs_review = raw_needs_review and not format_reviewed
         if format_reviewed:
             format_status = "人工已确认"
+        elif is_empty_stub:
+            format_status = "空页面/无效拉取"
         elif needs_review:
             format_status = "需要人工审查"
         else:
@@ -461,6 +469,9 @@ class DesktopController:
             "anchor_count": len(anchors),
             "warning_count": len(warnings),
             "blocking_warning_count": len(blocking_warnings),
+            "is_empty_stub": is_empty_stub,
+            "stub_reason": stub_reason,
+            "has_zh_full": (bundle_dir / "paper_zh.md").exists(),
             "warnings": warnings,
             "warning_details": warning_details,
             "format_reviewed": format_reviewed,
@@ -500,6 +511,8 @@ class DesktopController:
             if intro_mode == "translated" and not card["zh_intro"]:
                 continue
             if intro_mode == "untranslated" and card["zh_intro"]:
+                continue
+            if intro_mode == "zh_full" and not card["has_zh_full"]:
                 continue
             if snap_mode == "has_repo" and not card["github_urls"]:
                 continue
@@ -599,6 +612,81 @@ class DesktopController:
         zh_intro = active_translator.translate(title=title, first_paragraph=first_para)
         self.summary_cache.set(clean_id, zh_intro)
         return zh_intro
+
+    def read_paper_zh_markdown(self, paper_id: str) -> str:
+        """Read persisted full-paper Chinese translation (paper_zh.md) if available."""
+        clean_id = paper_id.strip()
+        zh_path = self.config.sources_dir / clean_id / "paper_zh.md"
+        if not zh_path.exists():
+            return ""
+        return zh_path.read_text(encoding="utf-8")
+
+    def translate_paper_full(
+        self,
+        paper_id: str,
+        translator: FullPaperTranslatorProtocol | None = None,
+        force: bool = False,
+        max_chars_per_chunk: int = 4500,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> str:
+        """Translate full paper.md to Chinese and persist to paper_zh.md in read-only chassis."""
+        clean_id = paper_id.strip()
+        bundle_dir = self.config.sources_dir / clean_id
+        if not bundle_dir.exists():
+            raise FileNotFoundError(f"Source bundle not found: {clean_id}")
+
+        zh_path = bundle_dir / "paper_zh.md"
+        if zh_path.exists() and not force:
+            return zh_path.read_text(encoding="utf-8")
+
+        md_path = bundle_dir / "paper.md"
+        if not md_path.exists():
+            raise FileNotFoundError(f"paper.md not found for {clean_id}")
+        markdown = md_path.read_text(encoding="utf-8")
+        meta_path = bundle_dir / "meta.json"
+        title = clean_id
+        if meta_path.exists():
+            with contextlib.suppress(OSError, ValueError):
+                title = str(
+                    json.loads(meta_path.read_text(encoding="utf-8")).get("title") or clean_id
+                )
+
+        chunks = split_markdown_for_translation(markdown, max_chars=max_chars_per_chunk)
+        if not chunks:
+            raise ValueError(f"paper.md is empty for {clean_id}; cannot translate.")
+
+        active_translator = translator
+        if active_translator is None:
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            active_translator = DeepSeekFullPaperTranslator(
+                api_key=api_key,
+                base_url=self.config.models.tier1_base_url,
+                model=self.config.models.tier1_model,
+                ledger=self.ledger,
+            )
+
+        translated_parts: list[str] = []
+        total = len(chunks)
+        for idx, chunk in enumerate(chunks, start=1):
+            if progress_cb is not None:
+                progress_cb(idx, total)
+            translated_parts.append(
+                active_translator.translate_chunk(
+                    title=title,
+                    chunk=chunk,
+                    chunk_index=idx,
+                    total_chunks=total,
+                )
+            )
+
+        full_zh = "\n\n".join(translated_parts).strip() + "\n"
+        with self.permissions.writable_scope(
+            f"save full Chinese translation paper_zh.md for {clean_id}"
+        ):
+            zh_path.write_text(full_zh, encoding="utf-8")
+        return full_zh
 
     def discover_arxiv_to_csv(
         self,

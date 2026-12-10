@@ -225,6 +225,7 @@ class HealthCheckReport(BaseModel):
     total_papers_code_pulled: int = 0
     boilerplate_snapshots: list[BoilerplateSnapshotIssue] = Field(default_factory=list)
     papers_with_boilerplate_meta_urls: list[str] = Field(default_factory=list)
+    empty_or_stub_papers: list[str] = Field(default_factory=list)
     funnel_by_priority: list[PriorityFunnelRow] = Field(default_factory=list)
     next_action_papers: list[str] = Field(default_factory=list)
 

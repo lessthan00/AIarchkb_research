@@ -184,6 +184,27 @@ def cmd_delete_paper(
     console.print(f"[green]Deleted paper bundle:[/green] {clean_id}")
 
 
+@app.command("translate-paper")
+def cmd_translate_paper(
+    paper_id: Annotated[
+        str, typer.Argument(help="Archived paper_id to translate fully to Chinese")
+    ],
+    force: Annotated[
+        bool, typer.Option("--force", help="Re-translate even if paper_zh.md already exists")
+    ] = False,
+) -> None:
+    """Translate full paper.md to Chinese via Tier-1 API and persist to paper_zh.md."""
+    from ai_arch_kb.desktop.controller import DesktopController
+
+    cfg, _perm, _store, _ledger = _ctx()
+    ctrl = DesktopController(cfg)
+    zh_text = ctrl.translate_paper_full(paper_id=paper_id, force=force)
+    zh_path = cfg.sources_dir / paper_id.strip() / "paper_zh.md"
+    console.print(
+        f"[green]Saved full Chinese translation ({len(zh_text)} chars):[/green] {zh_path}"
+    )
+
+
 @app.command("ingest-csv")
 def cmd_ingest_csv(
     csv_path: Annotated[Path, typer.Argument(help="Path to CSV with arxiv_id column")],
@@ -716,6 +737,12 @@ def cmd_health(
         console.print(
             f"[yellow]Papers with legacy boilerplate URLs in meta.json:[/yellow] "
             f"{len(rep.papers_with_boilerplate_meta_urls)}"
+        )
+    if rep.empty_or_stub_papers:
+        console.print(
+            f"[red]Detected {len(rep.empty_or_stub_papers)} empty/stub papers "
+            "(consider refetch --force or delete-paper):[/red] "
+            + ", ".join(rep.empty_or_stub_papers)
         )
     if rep.next_action_papers:
         console.print(

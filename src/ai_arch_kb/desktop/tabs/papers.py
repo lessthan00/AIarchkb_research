@@ -22,6 +22,7 @@ def build_papers_tab(ctx: UIContext) -> None:
         "page": 1,
         "page_size": 20,
         "reader_pid": "",
+        "reader_lang": "en",
     }
 
     # --- Modal Dual-Source Paper Reader & Format Fix Dialog ---
@@ -44,11 +45,16 @@ def build_papers_tab(ctx: UIContext) -> None:
                     step=1,
                 ).classes("w-24")
                 reader_extract_btn = ui.button("一档抽取结论").props("dense color=accent")
+                reader_zh_btn = ui.button("全文翻译").props("dense color=indigo")
                 reader_reparse_btn = ui.button("重新解析").props("dense color=secondary")
                 reader_refetch_btn = ui.button("重新拉取").props("dense color=teal")
                 ui.button(
-                    "复制全文 MD",
+                    "复制当前 MD",
                     on_click=lambda: _copy_reader_md(),
+                ).props("dense flat")
+                ui.button(
+                    "打开目录 ↗",
+                    on_click=lambda: _open_reader_dir(),
                 ).props("dense flat")
                 ui.button(
                     "删除论文",
@@ -56,7 +62,12 @@ def build_papers_tab(ctx: UIContext) -> None:
                 ).props("dense flat color=negative")
                 ui.button("关闭", on_click=reader_dialog.close).props("dense flat color=grey")
 
-        reader_status = ui.label("").classes("text-xs text-slate-300")
+        with ui.row().classes("w-full items-center justify-between"):
+            reader_status = ui.label("").classes("text-xs text-slate-300")
+            reader_lang_toggle = ui.toggle(
+                {"en": "英文原文 (paper.md)", "zh": "中文全文 (paper_zh.md)"},
+                value="en",
+            ).props("dense no-caps toggle-color=primary")
 
         with (
             ui.element("div")
@@ -122,12 +133,22 @@ def build_papers_tab(ctx: UIContext) -> None:
 
             ui.button("确认删除", on_click=_confirm_delete_paper).props("color=negative")
 
+    def _open_reader_dir() -> None:
+        pid = str(state["reader_pid"])
+        if pid:
+            open_local_path(controller.config.sources_dir / pid)
+
     def _copy_reader_md() -> None:
         pid = str(state["reader_pid"])
         if not pid:
             return
+        if state["reader_lang"] == "zh":
+            zh_md = controller.read_paper_zh_markdown(pid)
+            if zh_md:
+                copy_to_clipboard(zh_md, f"已复制 {pid} 的中文全文 Markdown")
+                return
         bundle = controller.read_paper_bundle(pid)
-        copy_to_clipboard(str(bundle["markdown"]), f"已复制 {pid} 的完整 Markdown 原文")
+        copy_to_clipboard(str(bundle["markdown"]), f"已复制 {pid} 的英文原文 Markdown")
 
     def _save_reader_md() -> None:
         pid = str(state["reader_pid"])
@@ -219,20 +240,70 @@ def build_papers_tab(ctx: UIContext) -> None:
 
         await run_with_button_loading(reader_refetch_btn, _task)
 
+    async def _do_reader_translate_full() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+
+        async def _task() -> None:
+            reader_status.text = f"正在调用一档模型分段翻译 {pid} 全文并保存为 paper_zh.md..."
+            try:
+                await run.io_bound(controller.translate_paper_full, pid, None, False, 4500, None)
+                open_paper_reader(pid, open_dialog=False, lang="zh")
+                ctx.emit("papers", "header", "overview")
+                ui.notify(f"{pid} 全文翻译已完成并落盘为 paper_zh.md", type="positive")
+            except Exception as exc:
+                reader_status.text = f"全文翻译失败: {exc}"
+                ui.notify(f"全文翻译失败: {exc}", type="negative")
+
+        await run_with_button_loading(reader_zh_btn, _task)
+
+    def _render_reader_body() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+        if state["reader_lang"] == "zh":
+            zh_md = controller.read_paper_zh_markdown(pid)
+            if zh_md.strip():
+                reader_md_html.set_content(render_markdown_with_math_html(zh_md))
+            else:
+                reader_md_html.set_content(
+                    "<p class='text-slate-400'>该论文尚未生成中文全文。"
+                    "请点击顶部「全文翻译」按钮调用 API 翻译并永久保存为 paper_zh.md。</p>"
+                )
+        else:
+            bundle = controller.read_paper_bundle(pid)
+            reader_md_html.set_content(render_markdown_with_math_html(str(bundle["markdown"])))
+        ui.run_javascript("setTimeout(() => window.kbRenderMath(), 100);")
+
+    def _on_reader_lang_change(e: Any) -> None:
+        state["reader_lang"] = str(e.value or "en")
+        _render_reader_body()
+
+    reader_lang_toggle.on_value_change(_on_reader_lang_change)
     reader_reparse_btn.on_click(_do_reader_reparse)
     reader_refetch_btn.on_click(_do_reader_refetch)
+    reader_zh_btn.on_click(_do_reader_translate_full)
     reader_extract_btn.on_click(_do_reader_extract)
 
-    def open_paper_reader(target_pid: str, open_dialog: bool = True) -> None:
+    def open_paper_reader(
+        target_pid: str,
+        open_dialog: bool = True,
+        lang: str = "en",
+    ) -> None:
         state["reader_pid"] = target_pid
+        state["reader_lang"] = lang
+        reader_lang_toggle.value = lang
+        reader_lang_toggle.update()
         bundle = controller.read_paper_bundle(target_pid)
         card = controller.get_paper_card(target_pid)
         reader_title.text = f"[{target_pid}] {card['title']}"
+        zh_tag = "已存 paper_zh.md" if card["has_zh_full"] else "未全文翻译"
         reader_status.text = (
             f"格式状态: {card['format_status']} | 锚点: {card['anchor_count']} | "
-            f"格式预警: {card['blocking_warning_count']}"
+            f"格式预警: {card['blocking_warning_count']} | 中文全文: {zh_tag}"
         )
-        reader_md_html.set_content(render_markdown_with_math_html(str(bundle["markdown"])))
+        _render_reader_body()
         reader_md_editor.value = str(bundle["markdown"])
         reader_note_in.value = str(card.get("format_review_note", ""))
 
@@ -667,10 +738,15 @@ def build_papers_tab(ctx: UIContext) -> None:
                 label="排版格式",
             ).classes("w-36")
             paper_intro_filter = ui.select(
-                options={"all": "全部简介", "translated": "已有中文", "untranslated": "待翻译"},
+                options={
+                    "all": "全部中文状态",
+                    "zh_full": "已有中文全文",
+                    "translated": "已有中文简介",
+                    "untranslated": "待翻译简介",
+                },
                 value="all",
-                label="中文简介",
-            ).classes("w-32")
+                label="中文状态",
+            ).classes("w-36")
             paper_snap_filter = ui.select(
                 options={
                     "all": "全部代码",
@@ -767,8 +843,12 @@ def build_papers_tab(ctx: UIContext) -> None:
                                 ui.badge(pid, color="primary")
                                 ui.label(str(card["title"])).classes("font-semibold text-sm")
                             with ui.row().classes("items-center gap-2"):
+                                if card.get("has_zh_full"):
+                                    ui.badge("已有中文全文", color="indigo")
                                 if card["format_reviewed"]:
                                     ui.badge("格式已确认", color="teal")
+                                elif card.get("is_empty_stub"):
+                                    ui.badge("空页面/无效拉取", color="negative")
                                 elif needs_review:
                                     ui.badge(
                                         f"格式预警（{card['blocking_warning_count']} 条）",
@@ -850,6 +930,13 @@ def build_papers_tab(ctx: UIContext) -> None:
                                 "打开阅读器 / 修复格式",
                                 on_click=lambda target_pid=pid: open_paper_reader(target_pid),
                             ).props("dense color=primary")
+                            if card.get("has_zh_full"):
+                                ui.button(
+                                    "读中文全文",
+                                    on_click=lambda target_pid=pid: open_paper_reader(
+                                        target_pid, lang="zh"
+                                    ),
+                                ).props("dense color=indigo")
 
                             if needs_review:
 

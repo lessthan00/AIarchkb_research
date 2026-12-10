@@ -175,7 +175,10 @@ def test_missing_figure_ref_does_not_trigger_needs_review(
         "<html><body><article>"
         "<h1 class='ltx_title_document'>Clean Paper With Fig Ref</h1>"
         "<section id='sec-1'><h2>1 Introduction</h2>"
-        "<p>As shown in Figure 2, our method converges fast with $O(N)$ complexity.</p>"
+        "<p>As shown in Figure 2, our method converges fast with $O(N)$ complexity "
+        "across long sequence benchmarks while maintaining high accuracy and low memory "
+        "footprint on CPU-only evaluation setups. Extensive ablations confirm that "
+        "latent projection reduces key-value cache overhead without degrading perplexity.</p>"
         "</section></article></body></html>"
     )
     f = temp_runtime / "fig_only.html"

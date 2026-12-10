@@ -175,6 +175,12 @@ def build_overview_tab(ctx: UIContext) -> None:
                         "meta.json 仍含历史模板链接，清理时会同步净化。"
                     ).classes("text-xs text-amber-200")
 
+                if rep.empty_or_stub_papers:
+                    ui.label(
+                        f"检测到 {len(rep.empty_or_stub_papers)} 篇空页面/无效拉取论文"
+                        "（可在论文库中重新拉取或删除）：" + ", ".join(rep.empty_or_stub_papers)
+                    ).classes("text-xs font-semibold text-red-300")
+
                 if rep.next_action_papers:
                     ui.label(
                         "建议优先抽取的高优先级待处理论文：" + ", ".join(rep.next_action_papers)

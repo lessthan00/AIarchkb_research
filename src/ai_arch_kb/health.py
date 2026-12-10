@@ -11,6 +11,7 @@ from ai_arch_kb.ingest.arxiv_fetcher import (
     _BOILERPLATE_GITHUB_MARKERS,
     _force_rmtree,
     filter_paper_github_urls,
+    is_stub_markdown,
 )
 from ai_arch_kb.ingest.paper_summary import PaperSummaryCache
 from ai_arch_kb.ingest.validator import ReviewQueue
@@ -118,6 +119,7 @@ def run_kb_health_check(
 
     funnel_map: dict[int, PriorityFunnelRow] = {}
     papers_with_boilerplate_meta: list[str] = []
+    empty_or_stub_papers: list[str] = []
     unextracted_candidates: list[tuple[int, str]] = []
 
     paper_dirs = (
@@ -143,6 +145,24 @@ def run_kb_health_check(
         clean_urls = filter_paper_github_urls(raw_urls)
         if len(clean_urls) < len([u for u in raw_urls if str(u).strip()]):
             papers_with_boilerplate_meta.append(pid)
+
+        md_path = pdir / "paper.md"
+        anc_path = pdir / "anchors.json"
+        if md_path.exists():
+            try:
+                md_text = md_path.read_text(encoding="utf-8")
+                anc_cnt = (
+                    len(json.loads(anc_path.read_text(encoding="utf-8")))
+                    if anc_path.exists()
+                    else 0
+                )
+                is_stub, _reason = is_stub_markdown(md_text, anc_cnt)
+                if is_stub:
+                    empty_or_stub_papers.append(pid)
+            except (OSError, ValueError):
+                empty_or_stub_papers.append(pid)
+        else:
+            empty_or_stub_papers.append(pid)
 
         row = funnel_map.get(priority)
         if row is None:
@@ -180,6 +200,7 @@ def run_kb_health_check(
         total_papers_code_pulled=sum(r.code_pulled for r in funnel_rows),
         boilerplate_snapshots=boilerplate_issues,
         papers_with_boilerplate_meta_urls=sorted(papers_with_boilerplate_meta),
+        empty_or_stub_papers=sorted(empty_or_stub_papers),
         funnel_by_priority=funnel_rows,
         next_action_papers=[pid for _prio, pid in unextracted_candidates[:10]],
     )

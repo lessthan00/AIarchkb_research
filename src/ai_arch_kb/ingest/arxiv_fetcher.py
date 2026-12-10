@@ -31,6 +31,47 @@ _BOILERPLATE_GITHUB_MARKERS: tuple[str, ...] = (
     "dginev/ar5iv",
     "mathjax/mathjax",
 )
+_EMPTY_HTML_STUB_MARKERS: tuple[str, ...] = (
+    "see pages 1-last of",
+    "no html for",
+    "html is not available",
+    "not available in html",
+    "failed to convert",
+    "no html version",
+)
+
+
+def is_stub_markdown(markdown: str, anchor_count: int, min_chars: int = 250) -> tuple[bool, str]:
+    """Detect empty, placeholder, or \\includepdf-only stub pages from converted Markdown."""
+    stripped = markdown.strip()
+    low = stripped.lower()
+    if not stripped:
+        return True, "Empty markdown content"
+    if anchor_count == 0 and len(stripped) < min_chars:
+        return True, f"Stub page: 0 anchors and only {len(stripped)} chars"
+    if len(stripped) < min_chars:
+        for marker in _EMPTY_HTML_STUB_MARKERS:
+            if marker in low:
+                return True, f"Stub placeholder detected ({marker})"
+        return True, f"Content too short ({len(stripped)} < {min_chars} chars)"
+    if len(stripped) < 600 and any(m in low for m in _EMPTY_HTML_STUB_MARKERS):
+        return True, "Stub placeholder page detected"
+    return False, ""
+
+
+def validate_fetched_html(
+    html: str,
+    paper_id: str,
+    min_chars: int = 250,
+) -> tuple[bool, str]:
+    """Validate that fetched arXiv/ar5iv HTML contains real paper content, not an empty stub."""
+    if not html or not html.strip():
+        return False, "Empty HTML response"
+    parsed = parse_paper_html(html, paper_id=paper_id)
+    is_stub, reason = is_stub_markdown(parsed.markdown, len(parsed.anchors), min_chars=min_chars)
+    if is_stub:
+        return False, reason
+    return True, ""
 
 
 def filter_paper_github_urls(urls: Iterable[str]) -> list[str]:
@@ -185,11 +226,14 @@ def _download_html_with_fallback(
                             f"404 at {url}", request=resp.request, response=resp
                         )
                     resp.raise_for_status()
+                    valid, reason = validate_fetched_html(resp.text, paper_id=arxiv_id)
+                    if not valid:
+                        raise ValueError(f"Invalid/empty HTML at {url}: {reason}")
                     return url, resp.text
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             last_err = exc
             continue
-    raise RuntimeError(f"Failed to fetch HTML for {arxiv_id} from arxiv/ar5iv: {last_err}")
+    raise RuntimeError(f"Failed to fetch valid HTML for {arxiv_id} from arxiv/ar5iv: {last_err}")
 
 
 def fetch_arxiv_html_paper(
