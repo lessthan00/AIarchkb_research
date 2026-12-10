@@ -6,7 +6,7 @@ from typing import Any
 
 from nicegui import run, ui
 
-from ai_arch_kb.config import PROVIDER_PRESETS
+from ai_arch_kb.config import PROVIDER_PRESETS, EndpointTestResult
 from ai_arch_kb.desktop.ui_shared import UIContext, run_with_button_loading
 
 
@@ -71,6 +71,9 @@ def build_settings_tab(ctx: UIContext) -> None:
                 .props('new-value-mode="add-unique"')
             )
             fetch_models_btn = ui.button("在线拉取可用模型").props("dense color=secondary")
+            test_preset_btn = ui.button("测试当前配置", icon="network_check").props(
+                "dense color=teal"
+            )
             apply_tier3_sw = ui.switch("同步应用到三档质询 / AI 代码生成", value=True)
             apply_preset_btn = ui.button("一键应用为全局默认并保存").props("color=primary")
 
@@ -155,7 +158,31 @@ def build_settings_tab(ctx: UIContext) -> None:
             except Exception as exc:
                 ui.notify(f"应用配置失败: {exc}", type="negative")
 
+        async def do_test_preset() -> None:
+            key = str(inputs["OPENCODE_API_KEY"].value or "").strip()
+            url = str(inputs["OPENCODE_BASE_URL"].value or "").strip()
+            model = str(inputs["OPENCODE_MODEL"].value or "").strip()
+
+            async def _task() -> None:
+                res = await run.io_bound(
+                    controller.test_single_endpoint,
+                    key,
+                    url,
+                    model,
+                    is_embedding=False,
+                    role="preset",
+                    label="OpenCode / 服务商快速配置",
+                )
+                render_test_results([res])
+                ui.notify(
+                    f"{res.label} ({res.model})：{res.detail} [{res.latency_ms}ms]",
+                    type="positive" if res.ok else "negative",
+                )
+
+            await run_with_button_loading(test_preset_btn, _task)
+
         fetch_models_btn.on_click(do_fetch_models)
+        test_preset_btn.on_click(do_test_preset)
         apply_preset_btn.on_click(do_apply_preset)
 
     # --- Global Defaults & Budget Limits ---
@@ -232,6 +259,38 @@ def build_settings_tab(ctx: UIContext) -> None:
                     k_model,
                     value=init_model_val,
                 ).classes("w-48")
+                row_test_btn = ui.button(icon="network_check").props(
+                    "dense flat round size=sm color=teal"
+                )
+                row_test_btn.tooltip(f"单独测试「{label}」连通性")
+
+                async def _test_row(
+                    btn: Any = row_test_btn,
+                    lbl: str = label,
+                    kk: str = k_key,
+                    ku: str = k_url,
+                    km: str = k_model,
+                    is_emb: bool = (k_key == "OPENAI_API_KEY"),
+                ) -> None:
+                    async def _task() -> None:
+                        res = await run.io_bound(
+                            controller.test_single_endpoint,
+                            str(inputs[kk].value or "").strip(),
+                            str(inputs[ku].value or "").strip(),
+                            str(inputs[km].value or "").strip(),
+                            is_embedding=is_emb,
+                            role=kk.lower(),
+                            label=lbl,
+                        )
+                        render_test_results([res])
+                        ui.notify(
+                            f"{res.label} ({res.model})：{res.detail} [{res.latency_ms}ms]",
+                            type="positive" if res.ok else "negative",
+                        )
+
+                    await run_with_button_loading(btn, _task)
+
+                row_test_btn.on_click(_test_row)
 
         def _sync_effective_role_inputs(
             *,
@@ -290,7 +349,59 @@ def build_settings_tab(ctx: UIContext) -> None:
 
         with ui.row().classes("gap-2 mt-4"):
             ui.button("保存全部 API 配置到 .env", on_click=save_api_cfg).props("color=primary")
+            test_all_btn = ui.button(
+                "一键测试全部配置连通性",
+                icon="network_check",
+            ).props("color=teal")
             ui.button(
                 "全部同步为全局默认",
                 on_click=reset_overrides_to_default,
             ).props("flat")
+
+        test_results_box = ui.column().classes("w-full gap-2 mt-3")
+
+        def render_test_results(results: list[EndpointTestResult]) -> None:
+            test_results_box.clear()
+            ok_cnt = sum(1 for r in results if r.ok)
+            with test_results_box:
+                status_cls = "text-emerald-300" if ok_cnt == len(results) else "text-amber-300"
+                ui.label(
+                    f"连通性测试结果：通过 {ok_cnt} / {len(results)} 项"
+                    "（相同 Key/URL/模型自动去重只测一次）"
+                ).classes(f"text-xs font-semibold {status_cls}")
+                cols = [
+                    {"name": "status", "label": "状态", "field": "status"},
+                    {"name": "label", "label": "任务角色", "field": "label"},
+                    {"name": "model", "label": "模型", "field": "model"},
+                    {"name": "latency", "label": "耗时", "field": "latency"},
+                    {"name": "detail", "label": "返回详情 / 报错信息", "field": "detail"},
+                ]
+                rows = [
+                    {
+                        "role": r.role,
+                        "status": "✓ 通过" if r.ok else "✗ 失败",
+                        "label": r.label,
+                        "model": r.model or "(空)",
+                        "latency": f"{r.latency_ms} ms",
+                        "detail": r.detail,
+                    }
+                    for r in results
+                ]
+                ui.table(columns=cols, rows=rows, row_key="role").classes("w-full").props(
+                    "dense flat bordered"
+                )
+
+        async def do_test_all() -> None:
+            async def _task() -> None:
+                payload = {k: str(ctrl_in.value or "").strip() for k, ctrl_in in inputs.items()}
+                results = await run.io_bound(controller.test_all_configured_endpoints, payload)
+                render_test_results(results)
+                ok_cnt = sum(1 for r in results if r.ok)
+                ui.notify(
+                    f"一键连通性测试完成：{ok_cnt} / {len(results)} 项通过",
+                    type="positive" if ok_cnt == len(results) else "warning",
+                )
+
+            await run_with_button_loading(test_all_btn, _task)
+
+        test_all_btn.on_click(do_test_all)

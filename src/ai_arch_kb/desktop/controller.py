@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from ai_arch_kb.config import (
+    EndpointTestResult,
     SystemConfig,
     apply_cpu_thread_guardrails,
     build_provider_preset_settings,
     fetch_remote_models,
+    probe_llm_endpoint,
     read_api_settings,
     resolve_llm_endpoint,
     save_api_settings,
@@ -200,6 +202,131 @@ class DesktopController:
 
     def fetch_provider_models(self, base_url: str, api_key: str = "") -> list[str]:
         return fetch_remote_models(base_url=base_url, api_key=api_key)
+
+    def test_single_endpoint(
+        self,
+        api_key: str,
+        base_url: str,
+        model: str,
+        *,
+        is_embedding: bool = False,
+        role: str = "global",
+        label: str = "全局默认",
+        client: Any | None = None,
+    ) -> EndpointTestResult:
+        return probe_llm_endpoint(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            is_embedding=is_embedding,
+            role=role,
+            label=label,
+            client=client,
+        )
+
+    def test_all_configured_endpoints(
+        self,
+        settings: dict[str, str] | None = None,
+        *,
+        client_factory: Callable[[str, str], Any] | None = None,
+    ) -> list[EndpointTestResult]:
+        """Probe global + all 7 task endpoints, deduplicating identical (key, url, model) calls."""
+        cfg_map = settings if settings is not None else self.get_api_settings()
+        g_key = str(cfg_map.get("DEEPSEEK_API_KEY", "")).strip()
+        g_url = str(cfg_map.get("DEEPSEEK_BASE_URL", "")).strip()
+        g_model = str(cfg_map.get("TIER1_MODEL", "")).strip()
+
+        targets: list[tuple[str, str, str, str, str, bool]] = [
+            ("global", "全局默认", g_key, g_url, g_model, False),
+            (
+                "extract",
+                "结论抽取",
+                str(cfg_map.get("EXTRACT_API_KEY", "")).strip() or g_key,
+                str(cfg_map.get("EXTRACT_BASE_URL", "")).strip() or g_url,
+                str(cfg_map.get("EXTRACT_MODEL", "")).strip() or g_model,
+                False,
+            ),
+            (
+                "translate",
+                "全文翻译",
+                str(cfg_map.get("TRANSLATE_API_KEY", "")).strip() or g_key,
+                str(cfg_map.get("TRANSLATE_BASE_URL", "")).strip() or g_url,
+                str(cfg_map.get("TRANSLATE_MODEL", "")).strip() or g_model,
+                False,
+            ),
+            (
+                "review",
+                "AI 结论二审",
+                str(cfg_map.get("REVIEW_API_KEY", "")).strip() or g_key,
+                str(cfg_map.get("REVIEW_BASE_URL", "")).strip() or g_url,
+                str(cfg_map.get("REVIEW_MODEL", "")).strip() or g_model,
+                False,
+            ),
+            (
+                "discover",
+                "arXiv 发现扩展",
+                str(cfg_map.get("DISCOVER_API_KEY", "")).strip() or g_key,
+                str(cfg_map.get("DISCOVER_BASE_URL", "")).strip() or g_url,
+                str(cfg_map.get("DISCOVER_MODEL", "")).strip() or g_model,
+                False,
+            ),
+            (
+                "multihop",
+                "SAG2 多跳检索",
+                str(cfg_map.get("MULTIHOP_API_KEY", "")).strip() or g_key,
+                str(cfg_map.get("MULTIHOP_BASE_URL", "")).strip() or g_url,
+                str(cfg_map.get("MULTIHOP_MODEL", "")).strip() or g_model,
+                False,
+            ),
+            (
+                "tier3",
+                "三档质询/代码生成",
+                str(cfg_map.get("TIER3_API_KEY", "")).strip() or g_key,
+                str(cfg_map.get("TIER3_BASE_URL", "")).strip() or g_url,
+                str(cfg_map.get("TIER3_MODEL", "")).strip() or g_model,
+                False,
+            ),
+            (
+                "embedding",
+                "阶段 2 向量嵌入",
+                str(cfg_map.get("OPENAI_API_KEY", "")).strip(),
+                str(cfg_map.get("OPENAI_BASE_URL", "")).strip(),
+                str(cfg_map.get("EMBEDDING_MODEL", "")).strip(),
+                True,
+            ),
+        ]
+
+        cache: dict[tuple[str, str, str, bool], EndpointTestResult] = {}
+        results: list[EndpointTestResult] = []
+        for role, label, api_key, base_url, model, is_emb in targets:
+            sig = (api_key, base_url, model, is_emb)
+            if sig in cache:
+                prev = cache[sig]
+                results.append(
+                    EndpointTestResult(
+                        role=role,
+                        label=label,
+                        ok=prev.ok,
+                        model=prev.model,
+                        base_url=prev.base_url,
+                        latency_ms=prev.latency_ms,
+                        detail=f"{prev.detail}（复用 {prev.label} 测试结果）",
+                    )
+                )
+                continue
+            injected = client_factory(api_key, base_url) if client_factory is not None else None
+            res = probe_llm_endpoint(
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                is_embedding=is_emb,
+                role=role,
+                label=label,
+                client=injected,
+            )
+            cache[sig] = res
+            results.append(res)
+        return results
 
     def apply_provider_preset(
         self,

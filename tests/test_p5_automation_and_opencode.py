@@ -16,6 +16,7 @@ from ai_arch_kb.config import (
     SystemConfig,
     build_provider_preset_settings,
     fetch_remote_models,
+    probe_llm_endpoint,
     read_api_settings,
     resolve_llm_endpoint,
     save_api_settings,
@@ -561,3 +562,114 @@ def test_evidence_comparison_matrix_markdown_and_save(
     assert "93.3% KV cache reduction" in md
     assert "236B MoE" in md
     assert "#sec-intro" in md
+
+
+# ---------------------------------------------------------------------------
+# 6. One-Click API Endpoint Connectivity Test
+# ---------------------------------------------------------------------------
+
+
+def test_llm_endpoint_connectivity_chat_embedding_and_errors(
+    temp_runtime: Path,
+    temp_external_store: Path,
+) -> None:
+    # Missing API key or model fails fast without network call
+    r_no_key = probe_llm_endpoint("", "https://opencode.ai/zen/go/v1", "deepseek-v4.1-flash")
+    assert r_no_key.ok is False
+    assert "Key" in r_no_key.detail
+
+    r_no_model = probe_llm_endpoint("sk-test", "https://opencode.ai/zen/go/v1", "")
+    assert r_no_model.ok is False
+    assert "模型" in r_no_model.detail
+
+    # Fake OpenAI client supporting both chat and embeddings
+    calls: list[tuple[str, str]] = []
+
+    def _chat_create(**kwargs: object) -> object:
+        model = str(kwargs["model"])
+        calls.append(("chat", model))
+        if model == "bad-model":
+            raise RuntimeError("404 model not found")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))])
+
+    def _embed_create(**kwargs: object) -> object:
+        model = str(kwargs["model"])
+        calls.append(("embed", model))
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[0.1, 0.2, 0.3])])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_chat_create)),
+        embeddings=SimpleNamespace(create=_embed_create),
+    )
+
+    r_chat = probe_llm_endpoint(
+        "sk-go",
+        "https://opencode.ai/zen/go/v1",
+        "deepseek-v4.1-flash",
+        client=fake_client,
+    )
+    assert r_chat.ok is True
+    assert "OK" in r_chat.detail
+    assert r_chat.latency_ms >= 0.0
+
+    r_emb = probe_llm_endpoint(
+        "sk-go",
+        "https://opencode.ai/zen/go/v1",
+        "text-embedding-3-small",
+        is_embedding=True,
+        client=fake_client,
+    )
+    assert r_emb.ok is True
+    assert "3" in r_emb.detail
+
+    r_fail = probe_llm_endpoint(
+        "sk-go",
+        "https://opencode.ai/zen/go/v1",
+        "bad-model",
+        client=fake_client,
+    )
+    assert r_fail.ok is False
+    assert "404 model not found" in r_fail.detail
+
+    # Controller tests all configured roles with deduplication for identical (key, url, model)
+    calls.clear()
+    cfg = SystemConfig(
+        runtime_root=temp_runtime,
+        external_store_root=temp_external_store,
+        max_cpu_threads=4,
+    )
+    ctrl = DesktopController(cfg)
+    settings = {
+        "DEEPSEEK_API_KEY": "sk-go",
+        "DEEPSEEK_BASE_URL": "https://opencode.ai/zen/go/v1",
+        "TIER1_MODEL": "deepseek-v4.1-flash",
+        "EXTRACT_API_KEY": "",
+        "EXTRACT_BASE_URL": "",
+        "EXTRACT_MODEL": "",
+        "TRANSLATE_API_KEY": "",
+        "TRANSLATE_BASE_URL": "",
+        "TRANSLATE_MODEL": "",
+        "REVIEW_API_KEY": "sk-go",
+        "REVIEW_BASE_URL": "https://opencode.ai/zen/go/v1",
+        "REVIEW_MODEL": "glm-5.3",
+        "DISCOVER_API_KEY": "",
+        "DISCOVER_BASE_URL": "",
+        "DISCOVER_MODEL": "",
+        "MULTIHOP_API_KEY": "",
+        "MULTIHOP_BASE_URL": "",
+        "MULTIHOP_MODEL": "",
+        "TIER3_API_KEY": "sk-go",
+        "TIER3_BASE_URL": "https://opencode.ai/zen/go/v1",
+        "TIER3_MODEL": "deepseek-v4-pro",
+        "OPENAI_API_KEY": "sk-go",
+        "OPENAI_BASE_URL": "https://opencode.ai/zen/go/v1",
+        "EMBEDDING_MODEL": "text-embedding-3-small",
+    }
+    results = ctrl.test_all_configured_endpoints(
+        settings=settings,
+        client_factory=lambda _k, _u: fake_client,
+    )
+    assert len(results) == 8  # global + 7 task roles
+    assert all(r.ok for r in results)
+    # Only 4 unique network calls: flash (shared), glm-5.3, deepseek-v4-pro, embedding
+    assert len(calls) == 4

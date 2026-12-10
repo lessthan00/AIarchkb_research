@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 from dotenv import dotenv_values, load_dotenv, set_key
+from openai import OpenAI
 
 API_SETTING_KEYS: tuple[str, ...] = (
     "OPENCODE_API_KEY",
@@ -56,6 +59,105 @@ class ResolvedEndpoint:
     api_key: str
     base_url: str
     model: str
+
+
+@dataclass(frozen=True)
+class EndpointTestResult:
+    role: str
+    label: str
+    ok: bool
+    model: str
+    base_url: str
+    latency_ms: float
+    detail: str
+
+
+def probe_llm_endpoint(
+    api_key: str,
+    base_url: str,
+    model: str,
+    *,
+    is_embedding: bool = False,
+    role: str = "global",
+    label: str = "全局默认",
+    timeout: float = 15.0,
+    client: Any | None = None,
+) -> EndpointTestResult:
+    """Perform a minimal live connectivity probe against a chat or embedding endpoint."""
+    clean_key = api_key.strip()
+    clean_url = base_url.strip()
+    clean_model = model.strip()
+    if not clean_key:
+        return EndpointTestResult(
+            role=role,
+            label=label,
+            ok=False,
+            model=clean_model,
+            base_url=clean_url,
+            latency_ms=0.0,
+            detail="API Key 为空，请先填写。",
+        )
+    if not clean_model:
+        return EndpointTestResult(
+            role=role,
+            label=label,
+            ok=False,
+            model=clean_model,
+            base_url=clean_url,
+            latency_ms=0.0,
+            detail="模型名称为空，请先填写或选择模型。",
+        )
+
+    t0 = time.perf_counter()
+    try:
+        active_client: Any = (
+            client
+            if client is not None
+            else OpenAI(
+                api_key=clean_key,
+                base_url=clean_url or None,
+                timeout=timeout,
+            )
+        )
+        if is_embedding:
+            resp = active_client.embeddings.create(model=clean_model, input="ping")
+            vec = list(resp.data[0].embedding)
+            if not vec:
+                raise RuntimeError("Embedding endpoint returned an empty vector.")
+            detail = f"连通成功（向量维度={len(vec)}）"
+        else:
+            kwargs: dict[str, Any] = {
+                "model": clean_model,
+                "messages": [{"role": "user", "content": "Reply with OK"}],
+                "max_tokens": 16,
+            }
+            resp = active_client.chat.completions.create(**kwargs)
+            msg = getattr(resp.choices[0], "message", None)
+            content = str(getattr(msg, "content", "") or "").strip()
+            reasoning = str(getattr(msg, "reasoning_content", "") or "").strip()
+            preview = (content or reasoning or "已收到响应").replace("\n", " ")[:48]
+            detail = f"连通成功（返回: {preview}）"
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return EndpointTestResult(
+            role=role,
+            label=label,
+            ok=True,
+            model=clean_model,
+            base_url=clean_url,
+            latency_ms=latency_ms,
+            detail=detail,
+        )
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return EndpointTestResult(
+            role=role,
+            label=label,
+            ok=False,
+            model=clean_model,
+            base_url=clean_url,
+            latency_ms=latency_ms,
+            detail=str(exc).strip()[:240] or type(exc).__name__,
+        )
 
 
 @dataclass(frozen=True)
