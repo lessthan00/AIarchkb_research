@@ -458,6 +458,7 @@ def snapshot_github_repo(
     name: str | None = None,
     code_only: bool = True,
     max_file_bytes: int = 512 * 1024,
+    timeout_sec: float = 90.0,
 ) -> Path:
     """Shallow-clone (--depth 1) a GitHub repo, prune non-code/large assets, and lock read-only."""
     repo_name = name or re.split(r"[/\\]", repo_url.rstrip("/\\"))[-1].removesuffix(".git")
@@ -465,6 +466,8 @@ def snapshot_github_repo(
 
     git_env = dict(os.environ)
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GCM_INTERACTIVE"] = "never"
 
     with permission_controller.writable_scope(
         f"snapshot github repo {repo_name}", target_paths=[target_dir]
@@ -479,52 +482,67 @@ def snapshot_github_repo(
             "--depth",
             "1",
             "--single-branch",
+            "--no-tags",
             "--no-recurse-submodules",
         ]
         filter_cmd = [*base_cmd, f"--filter=blob:limit={max_file_bytes}", repo_url, str(target_dir)]
         try:
-            subprocess.run(
-                filter_cmd,
+            try:
+                subprocess.run(
+                    filter_cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=git_env,
+                    timeout=timeout_sec,
+                )
+            except subprocess.CalledProcessError:
+                if target_dir.exists():
+                    _force_rmtree(target_dir)
+                subprocess.run(
+                    [*base_cmd, repo_url, str(target_dir)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=git_env,
+                    timeout=timeout_sec,
+                )
+
+            if commit_sha:
+                subprocess.run(
+                    ["git", "-C", str(target_dir), "fetch", "--depth", "1", "origin", commit_sha],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=git_env,
+                    timeout=timeout_sec,
+                )
+                subprocess.run(
+                    ["git", "-C", str(target_dir), "checkout", "FETCH_HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=git_env,
+                    timeout=timeout_sec,
+                )
+
+            head_proc = subprocess.run(
+                ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
                 check=True,
                 capture_output=True,
                 text=True,
                 env=git_env,
+                timeout=15.0,
             )
-        except subprocess.CalledProcessError:
+            locked_sha = head_proc.stdout.strip()
+        except subprocess.TimeoutExpired as exc:
             if target_dir.exists():
                 _force_rmtree(target_dir)
-            subprocess.run(
-                [*base_cmd, repo_url, str(target_dir)],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=git_env,
-            )
-
-        if commit_sha:
-            subprocess.run(
-                ["git", "-C", str(target_dir), "fetch", "--depth", "1", "origin", commit_sha],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=git_env,
-            )
-            subprocess.run(
-                ["git", "-C", str(target_dir), "checkout", "FETCH_HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=git_env,
-            )
-
-        head_proc = subprocess.run(
-            ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-            env=git_env,
-        )
-        locked_sha = head_proc.stdout.strip()
+            raise RuntimeError(f"git clone timed out after {timeout_sec}s for {repo_url}") from exc
+        except Exception:
+            if target_dir.exists():
+                _force_rmtree(target_dir)
+            raise
 
         kept_files = 0
         pruned_files = 0

@@ -681,12 +681,26 @@ def build_papers_tab(ctx: UIContext) -> None:
 
         async def do_batch_snapshot() -> None:
             async def _task() -> None:
-                batch_progress_label.text = "正在批量浅克隆全部论文纯代码快照（--depth 1）..."
-                res = await run.io_bound(controller.snapshot_all_paper_repos, True)
-                msg = (
-                    f"纯代码快照完成：总计 {res['total']} | 新增 {len(res['succeeded'])} | "
-                    f"跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
+                batch_progress_label.text = (
+                    "正在 4 并发浅克隆纯代码快照（P1 优先 · --no-tags · 90s 超时防卡死）..."
                 )
+
+                def _on_prog(done: int, total: int, rname: str) -> None:
+                    batch_progress_label.text = f"代码快照进度：{done} / {total}（刚完成 {rname}）"
+
+                res = await run.io_bound(
+                    controller.snapshot_all_paper_repos, True, 4, None, _on_prog
+                )
+                msg = (
+                    f"纯代码快照完成：总仓 {res['total']} | 新增 {len(res['succeeded'])} | "
+                    f"已存在跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
+                )
+                if res["failed"]:
+                    sample_errs = "; ".join(
+                        f"{u.rstrip('/').split('/')[-1]}: {e[:60]}"
+                        for u, e in list(res["failed"].items())[:3]
+                    )
+                    msg += f"（失败示例：{sample_errs}）"
                 batch_progress_label.text = msg
                 ctx.emit("snapshots", "papers", "header", "overview")
                 ui.notify(msg, type="positive" if not res["failed"] else "warning")

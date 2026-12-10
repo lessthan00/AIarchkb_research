@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -43,18 +44,21 @@ class PermissionController:
     def __init__(self, chassis_root: Path) -> None:
         self.chassis_root = chassis_root.resolve()
         self._state_path = self.chassis_root.parent / self.STATE_FILENAME
+        self._lock = threading.RLock()
+        self._active_scopes = 0
 
     def _write_state(self, writable: bool, reason: str) -> None:
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "chassis_root": str(self.chassis_root),
-            "writable": writable,
-            "reason": reason,
-            "updated_at": datetime.now(UTC).isoformat(),
-        }
-        tmp = self._state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, self._state_path)
+        with self._lock:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "chassis_root": str(self.chassis_root),
+                "writable": writable,
+                "reason": reason,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            tmp = self._state_path.with_suffix(f".{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, self._state_path)
 
     def is_writable(self) -> bool:
         if not self._state_path.exists():
@@ -108,23 +112,28 @@ class PermissionController:
         target_paths: Sequence[Path] | None = None,
     ) -> Iterator[None]:
         """Temporarily unlock chassis (or specific target_paths) for a write, always re-locking."""
-        was_writable = self.is_writable()
-        if not was_writable:
-            if target_paths is not None:
+        with self._lock:
+            was_writable = self.is_writable() and self._active_scopes == 0
+            self._active_scopes += 1
+            if not was_writable:
                 self.chassis_root.mkdir(parents=True, exist_ok=True)
-                self._apply_os_mode(writable=True, roots=target_paths)
-                self._write_state(writable=True, reason=reason)
-            else:
-                self.unlock(reason=reason)
+                if target_paths is not None:
+                    self._apply_os_mode(writable=True, roots=target_paths)
+                    self._write_state(writable=True, reason=reason)
+                else:
+                    self.unlock(reason=reason)
         try:
             yield
         finally:
-            if not was_writable:
-                if target_paths is not None:
-                    self._apply_os_mode(writable=False, roots=target_paths)
-                    self._write_state(writable=False, reason=f"auto-lock after: {reason}")
-                else:
-                    self.lock(reason=f"auto-lock after: {reason}")
+            with self._lock:
+                self._active_scopes = max(0, self._active_scopes - 1)
+                if not was_writable:
+                    if target_paths is not None:
+                        self._apply_os_mode(writable=False, roots=target_paths)
+                        if self._active_scopes == 0:
+                            self._write_state(writable=False, reason=f"auto-lock after: {reason}")
+                    elif self._active_scopes == 0:
+                        self.lock(reason=f"auto-lock after: {reason}")
 
 
 def _is_within(target: Path, root: Path) -> bool:

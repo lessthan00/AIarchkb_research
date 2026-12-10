@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -978,42 +979,90 @@ class DesktopController:
             "total_snapshots_on_disk": len(snap_names),
         }
 
-    def snapshot_all_paper_repos(self, code_only: bool = True) -> dict[str, Any]:
-        """Batch shallow-clone (--depth 1, code-only) GitHub repos from all imported papers."""
-        urls: list[str] = []
-        seen_urls: set[str] = set()
+    def snapshot_all_paper_repos(
+        self,
+        code_only: bool = True,
+        max_workers: int = 4,
+        limit: int | None = None,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Batch shallow-clone (--depth 1, code-only) GitHub repos concurrently, P1 first."""
+        url_priority: dict[str, tuple[int, str]] = {}
         for pid in self.list_papers():
             try:
                 meta_path = self.config.sources_dir / pid / "meta.json"
                 if not meta_path.exists():
                     continue
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                prio = max(1, min(5, int(meta.get("source_priority", 1) or 1)))
                 for u in filter_paper_github_urls(list(meta.get("github_urls") or [])):
-                    if u.lower() not in seen_urls:
-                        seen_urls.add(u.lower())
-                        urls.append(u)
+                    key = u.lower()
+                    if key not in url_priority or prio < url_priority[key][0]:
+                        url_priority[key] = (prio, u)
             except Exception:
                 continue
 
-        existing_names = {str(s["repo_name"]).lower() for s in self.list_github_snapshots()}
-        succeeded: list[str] = []
-        skipped: list[str] = []
-        failed: dict[str, str] = {}
+        ordered_urls = [u for _prio, u in sorted(url_priority.values(), key=lambda x: (x[0], x[1]))]
 
-        for url in urls:
+        # Only treat directories with a valid snapshot_meta.json as already pulled
+        valid_existing: set[str] = set()
+        if self.config.github_snapshots_dir.exists():
+            for entry in self.config.github_snapshots_dir.iterdir():
+                if entry.is_dir() and (entry / "snapshot_meta.json").exists():
+                    valid_existing.add(entry.name.lower())
+
+        pending: list[tuple[str, str]] = []
+        skipped: list[str] = []
+        seen_names: set[str] = set(valid_existing)
+        for url in ordered_urls:
             repo_name = re.split(r"[/\\]", url.rstrip("/\\"))[-1].removesuffix(".git")
-            if repo_name.lower() in existing_names:
+            if repo_name.lower() in seen_names:
                 skipped.append(repo_name)
                 continue
+            seen_names.add(repo_name.lower())
+            pending.append((repo_name, url))
+
+        if limit is not None and limit > 0:
+            pending = pending[:limit]
+
+        succeeded: list[str] = []
+        failed: dict[str, str] = {}
+        total_pending = len(pending)
+
+        def _worker(item: tuple[str, str]) -> tuple[str, str, str | None]:
+            rname, target_url = item
             try:
-                self.snapshot_repo(url, code_only=code_only)
-                succeeded.append(repo_name)
-                existing_names.add(repo_name.lower())
+                self.snapshot_repo(target_url, code_only=code_only)
+                return rname, target_url, None
             except Exception as exc:
-                failed[url] = str(exc)
+                return rname, target_url, str(exc)
+
+        workers = max(1, int(max_workers))
+        if workers == 1 or total_pending <= 1:
+            for done_idx, item in enumerate(pending, start=1):
+                rname, target_url, err = _worker(item)
+                if err is None:
+                    succeeded.append(rname)
+                else:
+                    failed[target_url] = err
+                if progress_cb is not None:
+                    progress_cb(done_idx, total_pending, rname)
+        else:
+            done_idx = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_worker, item) for item in pending]
+                for fut in as_completed(futures):
+                    rname, target_url, err = fut.result()
+                    done_idx += 1
+                    if err is None:
+                        succeeded.append(rname)
+                    else:
+                        failed[target_url] = err
+                    if progress_cb is not None:
+                        progress_cb(done_idx, total_pending, rname)
 
         return {
-            "total": len(urls),
+            "total": len(ordered_urls),
             "succeeded": succeeded,
             "skipped": skipped,
             "failed": failed,
