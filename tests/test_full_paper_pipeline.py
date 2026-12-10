@@ -311,9 +311,15 @@ def test_clear_claims_and_queue_preserves_archived_papers_and_relocks_chassis(
     assert ctrl.get_status()["indexed_claims"] == 1
     assert ctrl.get_status()["pending_reviews"] == 1
 
+    # Reject all pending removes only unapproved items, preserving indexed LanceDB claims
+    removed_pending = ctrl.reject_all_pending_claims()
+    assert removed_pending == 1
+    assert ctrl.get_status()["pending_reviews"] == 0
+    assert ctrl.get_status()["indexed_claims"] == 1
+
     res = ctrl.clear_claims_and_queue(clear_queue=True)
     assert res["cleared_indexed"] == 1
-    assert res["cleared_queue"] == 2
+    assert res["cleared_queue"] == 1
     assert ctrl.get_status()["indexed_claims"] == 0
     assert ctrl.get_status()["pending_reviews"] == 0
     assert ctrl.list_review_queue() == []

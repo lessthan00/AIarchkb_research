@@ -275,6 +275,21 @@ class ReviewQueue:
         self._save(kept)
         return True
 
+    def reject_all_pending(self, paper_id: str | None = None) -> int:
+        """Remove all unapproved pending items (optionally filtered by paper_id)."""
+        pid_filter = paper_id.strip() if paper_id and paper_id.strip() else None
+        items = self._load()
+        kept: list[ReviewItem] = []
+        removed = 0
+        for item in items:
+            if not item.approved and (pid_filter is None or item.claim.paper_id == pid_filter):
+                removed += 1
+                continue
+            kept.append(item)
+        if removed > 0:
+            self._save(kept)
+        return removed
+
     def annotate_ai_audit(self, claim_id: str, verdict: str, reason: str) -> ReviewItem:
         items = self._load()
         for item in items:

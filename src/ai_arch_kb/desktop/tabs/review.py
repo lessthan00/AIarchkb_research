@@ -101,6 +101,44 @@ def build_review_tab(ctx: UIContext) -> None:
 
                 confirm_clear_btn.on_click(_do_clear_kb)
 
+        reject_all_dialog = ui.dialog()
+        with reject_all_dialog, ui.card().classes("p-4 gap-3 max-w-md"):
+            ui.label("确认一键全驳回待审队列？").classes("text-base font-bold text-amber-400")
+            reject_all_desc = ui.label(
+                "将移出当前全部未过审的排队结论（不会影响 LanceDB 中已入库的结论）。"
+            ).classes("text-xs text-slate-300")
+            with ui.row().classes("w-full justify-end gap-2 mt-1"):
+                ui.button("取消", on_click=reject_all_dialog.close).props("flat")
+
+                def _do_reject_all_pending() -> None:
+                    pid_f = str(rev_pid_filter.value or "").strip() or None
+                    removed = controller.reject_all_pending_claims(paper_id=pid_f)
+                    reject_all_dialog.close()
+                    ctx.emit("review", "header", "overview")
+                    ui.notify(
+                        f"已一键驳回并移出 {removed} 条待审结论（已入库结论不受影响）",
+                        type="warning" if removed else "info",
+                    )
+
+                ui.button("确认全驳回", on_click=_do_reject_all_pending).props("color=warning")
+
+        def _open_reject_all_dialog() -> None:
+            pid_f = str(rev_pid_filter.value or "").strip()
+            if pid_f:
+                reject_all_desc.text = (
+                    f"将移出论文 {pid_f} 下的全部未过审排队结论（不会影响已入库结论）。"
+                )
+            else:
+                reject_all_desc.text = (
+                    "将移出队列中全部未过审的排队结论（不会影响 LanceDB 中已入库的结论）。"
+                )
+            reject_all_dialog.open()
+
+        ui.button(
+            "一键全驳回待审",
+            icon="clear_all",
+            on_click=_open_reject_all_dialog,
+        ).props("dense flat color=warning")
         ui.button(
             "清空已入库结论",
             icon="delete_sweep",

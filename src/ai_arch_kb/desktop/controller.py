@@ -1396,6 +1396,10 @@ class DesktopController:
     def reject_claim(self, claim_id: str) -> bool:
         return self.review_queue.reject(claim_id)
 
+    def reject_all_pending_claims(self, paper_id: str | None = None) -> int:
+        """Reject and remove all unapproved pending claims without touching indexed LanceDB."""
+        return self.review_queue.reject_all_pending(paper_id=paper_id)
+
     def clear_claims_and_queue(self, clear_queue: bool = True) -> dict[str, int]:
         """Clear all indexed claims in LanceDB (and optionally review_queue.json) safely."""
         with self.permissions.writable_scope(
