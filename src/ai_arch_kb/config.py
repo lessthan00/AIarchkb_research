@@ -6,9 +6,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 from dotenv import dotenv_values, load_dotenv, set_key
 
 API_SETTING_KEYS: tuple[str, ...] = (
+    "OPENCODE_API_KEY",
+    "OPENCODE_BASE_URL",
+    "OPENCODE_MODEL",
     "DEEPSEEK_API_KEY",
     "DEEPSEEK_BASE_URL",
     "TIER1_MODEL",
@@ -54,6 +58,110 @@ class ResolvedEndpoint:
     model: str
 
 
+@dataclass(frozen=True)
+class ProviderPreset:
+    preset_id: str
+    label: str
+    base_url: str
+    models: tuple[str, ...]
+
+
+PROVIDER_PRESETS: dict[str, ProviderPreset] = {
+    "opencode_go": ProviderPreset(
+        preset_id="opencode_go",
+        label="OpenCode Go（包月套餐 · /zen/go/v1）",
+        base_url="https://opencode.ai/zen/go/v1",
+        models=("deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-flash"),
+    ),
+    "opencode_zen": ProviderPreset(
+        preset_id="opencode_zen",
+        label="OpenCode Zen（按量/免费 · /zen/v1）",
+        base_url="https://opencode.ai/zen/v1",
+        models=(
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash-ultra-fast",
+        ),
+    ),
+    "deepseek_official": ProviderPreset(
+        preset_id="deepseek_official",
+        label="DeepSeek 官方 API（api.deepseek.com/v1）",
+        base_url="https://api.deepseek.com/v1",
+        models=("deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro", "deepseek-flash"),
+    ),
+}
+
+
+def build_provider_preset_settings(
+    preset_id: str,
+    api_key: str,
+    model: str,
+    *,
+    base_url_override: str = "",
+    apply_global: bool = True,
+    apply_tier3: bool = False,
+    apply_roles: list[str] | None = None,
+) -> dict[str, str]:
+    """Build .env setting overrides from a named provider preset (e.g. OpenCode Go/Zen)."""
+    clean_id = preset_id.strip().lower()
+    if clean_id not in PROVIDER_PRESETS:
+        raise ValueError(f"Unknown provider preset: {preset_id}")
+    preset = PROVIDER_PRESETS[clean_id]
+    resolved_url = base_url_override.strip() or preset.base_url
+    resolved_key = api_key.strip()
+    resolved_model = model.strip() or preset.models[0]
+
+    payload: dict[str, str] = {}
+    if clean_id.startswith("opencode_"):
+        payload["OPENCODE_API_KEY"] = resolved_key
+        payload["OPENCODE_BASE_URL"] = resolved_url
+        payload["OPENCODE_MODEL"] = resolved_model
+
+    if apply_global:
+        payload["DEEPSEEK_API_KEY"] = resolved_key
+        payload["DEEPSEEK_BASE_URL"] = resolved_url
+        payload["TIER1_MODEL"] = resolved_model
+
+    if apply_tier3:
+        payload["TIER3_API_KEY"] = resolved_key
+        payload["TIER3_BASE_URL"] = resolved_url
+        payload["TIER3_MODEL"] = resolved_model
+
+    for role in apply_roles or []:
+        r = role.strip().lower()
+        if r not in LLM_ROLE_PREFIXES:
+            raise ValueError(f"Unknown LLM role: {role}")
+        prefix = LLM_ROLE_PREFIXES[r]
+        payload[f"{prefix}_API_KEY"] = resolved_key
+        payload[f"{prefix}_BASE_URL"] = resolved_url
+        payload[f"{prefix}_MODEL"] = resolved_model
+
+    return payload
+
+
+def fetch_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[str]:
+    """Query an OpenAI-compatible /models endpoint and return sorted unique model IDs."""
+    clean_url = base_url.strip().rstrip("/")
+    if not clean_url:
+        raise ValueError("base_url must not be empty.")
+    headers: dict[str, str] = {}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    resp = httpx.get(f"{clean_url}/models", headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    body = resp.json()
+    items = body.get("data", []) if isinstance(body, dict) else []
+    ids = sorted(
+        {
+            str(entry.get("id", "")).strip()
+            for entry in items
+            if isinstance(entry, dict) and str(entry.get("id", "")).strip()
+        }
+    )
+    return ids
+
+
 def default_env_path() -> Path:
     """Resolve the repository-root .env file (or cwd/.env fallback)."""
     repo_env = Path(__file__).resolve().parents[2] / ".env"
@@ -75,6 +183,9 @@ def read_api_settings(env_path: Path | None = None) -> dict[str, str]:
     target = env_path or default_env_path()
     file_vals: dict[str, str | None] = dotenv_values(target) if target.exists() else {}
     defaults = {
+        "OPENCODE_API_KEY": "",
+        "OPENCODE_BASE_URL": "https://opencode.ai/zen/go/v1",
+        "OPENCODE_MODEL": "deepseek-v4.1-flash",
         "DEEPSEEK_API_KEY": "",
         "DEEPSEEK_BASE_URL": "https://api.deepseek.com/v1",
         "TIER1_MODEL": "deepseek-chat",

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
 from nicegui import run, ui
 
+from ai_arch_kb.desktop.controller import TaskCancelledError
 from ai_arch_kb.desktop.ui_shared import (
     UIContext,
     copy_to_clipboard,
@@ -661,123 +663,199 @@ def build_papers_tab(ctx: UIContext) -> None:
                 batch_extract_btn = ui.button("批量抽取未抽取论文").props("dense color=accent")
                 batch_snap_btn = ui.button("一键拉取全部纯代码快照").props("dense color=teal")
                 batch_trans_btn = ui.button("批量全文翻译未翻译论文").props("dense color=indigo")
+                batch_cancel_btn = ui.button("中止任务").props("dense color=negative")
+                batch_cancel_btn.disable()
                 batch_reparse_btn = ui.button("批量重解析").props("dense flat")
                 ui.button("刷新", on_click=lambda: render_paper_cards()).props("dense flat")
 
         batch_progress_label = ui.label("").classes("text-xs text-sky-300")
+        batch_cancel_holder: list[threading.Event | None] = [None]
+
+        def _begin_batch_cancel() -> threading.Event:
+            ev = threading.Event()
+            batch_cancel_holder[0] = ev
+            batch_cancel_btn.enable()
+            return ev
+
+        def _end_batch_cancel() -> None:
+            batch_cancel_holder[0] = None
+            batch_cancel_btn.disable()
+
+        def do_cancel_batch() -> None:
+            ev = batch_cancel_holder[0]
+            if ev is not None:
+                ev.set()
+                batch_progress_label.text = (
+                    "正在优雅中止当前批量任务（等待当前项结束后停止，已完成成果将保留）..."
+                )
+                ui.notify("已请求中止当前批量任务", type="warning")
+
+        batch_cancel_btn.on_click(do_cancel_batch)
 
         async def do_batch_extract() -> None:
             async def _task() -> None:
-                queued_pids = {i.claim.paper_id for i in controller.list_review_queue()}
-                indexed_pids = {c.paper_id for c in controller.store.list_claims()}
-                extracted_pids = queued_pids | indexed_pids
-                cards = controller.list_paper_cards()
-                candidates = [
-                    c
-                    for c in cards
-                    if not c.get("is_empty_stub") and str(c["paper_id"]) not in extracted_pids
-                ]
-                candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
-                target_pids = [str(c["paper_id"]) for c in candidates]
-                if not target_pids:
-                    ui.notify("所有有效论文均已完成抽取。", type="info")
-                    return
+                cancel_ev = _begin_batch_cancel()
+                try:
+                    queued_pids = {i.claim.paper_id for i in controller.list_review_queue()}
+                    indexed_pids = {c.paper_id for c in controller.store.list_claims()}
+                    extracted_pids = queued_pids | indexed_pids
+                    cards = controller.list_paper_cards()
+                    candidates = [
+                        c
+                        for c in cards
+                        if not c.get("is_empty_stub") and str(c["paper_id"]) not in extracted_pids
+                    ]
+                    candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
+                    target_pids = [str(c["paper_id"]) for c in candidates]
+                    if not target_pids:
+                        ui.notify("所有有效论文均已完成抽取。", type="info")
+                        return
 
-                processed = 0
-                queued_total = 0
-                failed: dict[str, str] = {}
-                budget_stopped = False
-                for idx, pid in enumerate(target_pids, start=1):
-                    batch_progress_label.text = (
-                        f"正在抽取未抽取论文 {idx} / {len(target_pids)}（{pid}）..."
+                    processed = 0
+                    queued_total = 0
+                    failed: dict[str, str] = {}
+                    budget_stopped = False
+                    user_cancelled = False
+                    for idx, pid in enumerate(target_pids, start=1):
+                        if cancel_ev.is_set():
+                            user_cancelled = True
+                            break
+                        batch_progress_label.text = (
+                            f"正在抽取未抽取论文 {idx} / {len(target_pids)}（{pid}）..."
+                        )
+                        try:
+                            rep = await run.io_bound(controller.extract_claims_for_paper, pid, 8)
+                            processed += 1
+                            queued_total += len(rep.queued_items)
+                            ctx.emit("review", "header")
+                        except BudgetExceededError as exc:
+                            budget_stopped = True
+                            ui.notify(f"触发预算熔断，已停止继续抽取: {exc}", type="warning")
+                            break
+                        except Exception as exc:
+                            failed[pid] = str(exc)
+
+                    suffix = (
+                        "（已手动中止）"
+                        if user_cancelled
+                        else ("（触发预算上限已暂停）" if budget_stopped else "")
                     )
-                    try:
-                        rep = await run.io_bound(controller.extract_claims_for_paper, pid, 8)
-                        processed += 1
-                        queued_total += len(rep.queued_items)
-                        ctx.emit("review", "header")
-                    except BudgetExceededError as exc:
-                        budget_stopped = True
-                        ui.notify(f"触发预算熔断，已停止继续抽取: {exc}", type="warning")
-                        break
-                    except Exception as exc:
-                        failed[pid] = str(exc)
-
-                suffix = "（触发预算上限已暂停）" if budget_stopped else ""
-                msg = (
-                    f"批量抽取完成{suffix}：处理 {processed} / {len(target_pids)} 篇 | "
-                    f"入审核队列 {queued_total} 条 | 失败 {len(failed)} 篇"
-                )
-                batch_progress_label.text = msg
-                ctx.emit("review", "header", "overview")
-                ui.notify(msg, type="positive" if not failed and not budget_stopped else "warning")
+                    msg = (
+                        f"批量抽取完成{suffix}：处理 {processed} / {len(target_pids)} 篇 | "
+                        f"入审核队列 {queued_total} 条 | 失败 {len(failed)} 篇"
+                    )
+                    batch_progress_label.text = msg
+                    ctx.emit("review", "header", "overview")
+                    ui.notify(
+                        msg,
+                        type="positive"
+                        if not failed and not budget_stopped and not user_cancelled
+                        else "warning",
+                    )
+                finally:
+                    _end_batch_cancel()
 
             await run_with_button_loading(batch_extract_btn, _task)
 
         async def do_batch_snapshot() -> None:
             async def _task() -> None:
-                batch_progress_label.text = (
-                    "正在 4 并发浅克隆纯代码快照（P1 优先 · --no-tags · 90s 超时防卡死）..."
-                )
-
-                def _on_prog(done: int, total: int, rname: str) -> None:
-                    batch_progress_label.text = f"代码快照进度：{done} / {total}（刚完成 {rname}）"
-
-                res = await run.io_bound(
-                    controller.snapshot_all_paper_repos, True, 4, None, _on_prog
-                )
-                msg = (
-                    f"纯代码快照完成：总仓 {res['total']} | 新增 {len(res['succeeded'])} | "
-                    f"已存在跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
-                )
-                if res["failed"]:
-                    sample_errs = "; ".join(
-                        f"{u.rstrip('/').split('/')[-1]}: {e[:60]}"
-                        for u, e in list(res["failed"].items())[:3]
+                cancel_ev = _begin_batch_cancel()
+                try:
+                    batch_progress_label.text = (
+                        "正在 4 并发浅克隆纯代码快照（P1 优先 · --no-tags · 90s 超时防卡死）..."
                     )
-                    msg += f"（失败示例：{sample_errs}）"
-                batch_progress_label.text = msg
-                ctx.emit("snapshots", "papers", "header", "overview")
-                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+
+                    def _on_prog(done: int, total: int, rname: str) -> None:
+                        batch_progress_label.text = (
+                            f"代码快照进度：{done} / {total}（刚完成 {rname}）"
+                        )
+
+                    res = await run.io_bound(
+                        controller.snapshot_all_paper_repos, True, 4, None, _on_prog, cancel_ev
+                    )
+                    suffix = "（已手动中止）" if res.get("cancelled") else ""
+                    msg = (
+                        f"纯代码快照完成{suffix}：总仓 {res['total']} | "
+                        f"新增 {len(res['succeeded'])} | "
+                        f"已存在跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
+                    )
+                    if res["failed"]:
+                        sample_errs = "; ".join(
+                            f"{u.rstrip('/').split('/')[-1]}: {e[:60]}"
+                            for u, e in list(res["failed"].items())[:3]
+                        )
+                        msg += f"（失败示例：{sample_errs}）"
+                    batch_progress_label.text = msg
+                    ctx.emit("snapshots", "papers", "header", "overview")
+                    ok_snap = not res["failed"] and not res.get("cancelled")
+                    ui.notify(msg, type="positive" if ok_snap else "warning")
+                finally:
+                    _end_batch_cancel()
 
             await run_with_button_loading(batch_snap_btn, _task)
 
         async def do_batch_translate() -> None:
             async def _task() -> None:
-                cards = controller.list_paper_cards(intro_filter="no_zh_full")
-                candidates = [c for c in cards if not c.get("is_empty_stub")]
-                candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
-                missing = [str(c["paper_id"]) for c in candidates]
-                if not missing:
-                    ui.notify("所有有效论文均已生成中文全文 (paper_zh.md)。", type="info")
-                    return
-                done = 0
-                failed: dict[str, str] = {}
-                budget_stopped = False
-                for idx, pid in enumerate(missing, start=1):
-                    batch_progress_label.text = (
-                        f"正在全文翻译 {idx} / {len(missing)}（{pid} → paper_zh.md）..."
-                    )
-                    try:
-                        await run.io_bound(
-                            controller.translate_paper_full, pid, None, False, 4500, None
+                cancel_ev = _begin_batch_cancel()
+                try:
+                    cards = controller.list_paper_cards(intro_filter="no_zh_full")
+                    candidates = [c for c in cards if not c.get("is_empty_stub")]
+                    candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
+                    missing = [str(c["paper_id"]) for c in candidates]
+                    if not missing:
+                        ui.notify("所有有效论文均已生成中文全文 (paper_zh.md)。", type="info")
+                        return
+                    done = 0
+                    failed: dict[str, str] = {}
+                    budget_stopped = False
+                    user_cancelled = False
+                    for idx, pid in enumerate(missing, start=1):
+                        if cancel_ev.is_set():
+                            user_cancelled = True
+                            break
+                        batch_progress_label.text = (
+                            f"正在全文翻译 {idx} / {len(missing)}（{pid} → paper_zh.md）..."
                         )
-                        done += 1
-                        ctx.emit("header")
-                    except BudgetExceededError as exc:
-                        budget_stopped = True
-                        ui.notify(f"触发预算熔断，已停止继续翻译: {exc}", type="warning")
-                        break
-                    except Exception as exc:
-                        failed[pid] = str(exc)
-                suffix = "（触发预算上限已暂停）" if budget_stopped else ""
-                msg = (
-                    f"批量全文翻译完成{suffix}：成功 {done} / {len(missing)} 篇"
-                    f"（已存 paper_zh.md） | 失败 {len(failed)} 篇"
-                )
-                batch_progress_label.text = msg
-                ctx.emit("papers", "header", "overview")
-                ui.notify(msg, type="positive" if not failed and not budget_stopped else "warning")
+                        try:
+                            await run.io_bound(
+                                controller.translate_paper_full,
+                                pid,
+                                None,
+                                False,
+                                4500,
+                                None,
+                                cancel_ev,
+                            )
+                            done += 1
+                            ctx.emit("header")
+                        except TaskCancelledError:
+                            user_cancelled = True
+                            break
+                        except BudgetExceededError as exc:
+                            budget_stopped = True
+                            ui.notify(f"触发预算熔断，已停止继续翻译: {exc}", type="warning")
+                            break
+                        except Exception as exc:
+                            failed[pid] = str(exc)
+                    suffix = (
+                        "（已手动中止）"
+                        if user_cancelled
+                        else ("（触发预算上限已暂停）" if budget_stopped else "")
+                    )
+                    msg = (
+                        f"批量全文翻译完成{suffix}：成功 {done} / {len(missing)} 篇"
+                        f"（已存 paper_zh.md） | 失败 {len(failed)} 篇"
+                    )
+                    batch_progress_label.text = msg
+                    ctx.emit("papers", "header", "overview")
+                    ui.notify(
+                        msg,
+                        type="positive"
+                        if not failed and not budget_stopped and not user_cancelled
+                        else "warning",
+                    )
+                finally:
+                    _end_batch_cancel()
 
             await run_with_button_loading(batch_trans_btn, _task)
 

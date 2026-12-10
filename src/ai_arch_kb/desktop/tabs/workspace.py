@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 
 from nicegui import run, ui
@@ -130,16 +131,79 @@ def build_workspace_tab(ctx: UIContext) -> None:
                 )
 
         ui.separator().classes("my-3")
-        with ui.row().classes("w-full items-center gap-3"):
+        with ui.row().classes("w-full items-center gap-2"):
             exp_script_in = ui.input("实验脚本相对路径（例如 run.py）", value="run.py").classes(
                 "flex-1"
             )
             exp_timeout_in = ui.number(
                 "超时限制 (秒)", value=120, min=1, max=3600, step=10
-            ).classes("w-36")
-            run_exp_btn = ui.button("4 线程 CPU 护栏运行并记录 metrics.json").props(
-                "color=positive"
-            )
+            ).classes("w-32")
+            gen_tpl_btn = ui.button("生成 CPU 模板").props("dense color=secondary")
+            gen_ai_btn = ui.button("AI 按 PLAN 生成脚本").props("dense color=indigo")
+            run_exp_btn = ui.button("4 线程运行并记 metrics.json").props("dense color=positive")
+            writeback_btn = ui.button("回写 metrics → summary.md").props("dense color=amber")
+
+        def do_gen_template() -> None:
+            eid = str(active_exp_sel.value or "").strip()
+            script = str(exp_script_in.value or "run.py").strip() or "run.py"
+            if not eid:
+                ui.notify("请先选择实验工作区。", type="warning")
+                return
+            try:
+                p = controller.generate_experiment_template(eid, filename=script, overwrite=False)
+                render_active_metrics()
+                ui.notify(f"已生成 CPU 基准脚本模板: {eid}/{p.name}", type="positive")
+            except FileExistsError:
+                ui.notify(
+                    f"{eid}/{script} 已存在（为防覆盖未重写；请更换文件名或手动编辑）。",
+                    type="warning",
+                )
+            except Exception as exc:
+                ui.notify(f"生成模板失败: {exc}", type="negative")
+
+        async def do_gen_ai_script() -> None:
+            eid = str(active_exp_sel.value or "").strip()
+            script = str(exp_script_in.value or "run.py").strip() or "run.py"
+            if not eid:
+                ui.notify("请先选择实验工作区。", type="warning")
+                return
+
+            async def _task() -> None:
+                try:
+                    p = await run.io_bound(
+                        controller.generate_experiment_script_from_plan,
+                        eid,
+                        script,
+                        True,
+                    )
+                    render_active_metrics()
+                    ctx.emit("header", "overview")
+                    ui.notify(f"已基于 PLAN.md 生成实验脚本: {eid}/{p.name}", type="positive")
+                except Exception as exc:
+                    ui.notify(f"AI 生成脚本失败: {exc}", type="negative")
+
+            await run_with_button_loading(gen_ai_btn, _task)
+
+        def do_writeback_summary() -> None:
+            eid = str(active_exp_sel.value or "").strip()
+            if not eid:
+                ui.notify("请先选择实验工作区。", type="warning")
+                return
+            try:
+                summary_p = controller.append_metrics_to_summary(eid, include_comparison=True)
+                doc_type_sel.value = "summary.md"
+                doc_type_sel.update()
+                load_active_doc()
+                ui.notify(
+                    f"已将最新 metrics.json 与对比表追加到 {eid}/{summary_p.name} 的 ## Findings",
+                    type="positive",
+                )
+            except Exception as exc:
+                ui.notify(f"回写 summary.md 失败: {exc}", type="negative")
+
+        gen_tpl_btn.on_click(do_gen_template)
+        gen_ai_btn.on_click(do_gen_ai_script)
+        writeback_btn.on_click(do_writeback_summary)
 
         run_metrics_box = ui.column().classes("w-full gap-1 mt-2")
 
@@ -339,6 +403,18 @@ def build_workspace_tab(ctx: UIContext) -> None:
             gh_sha_in = ui.input("Commit SHA（可选）").classes("w-44")
             snap_manual_btn = ui.button("拉取纯代码快照").props("dense color=secondary")
             snap_all_btn = ui.button("一键拉取全部论文快照").props("dense color=teal")
+            snap_cancel_btn = ui.button("中止快照").props("dense flat color=negative")
+            snap_cancel_btn.disable()
+
+        snap_cancel_holder: list[threading.Event | None] = [None]
+
+        def do_cancel_snap() -> None:
+            ev = snap_cancel_holder[0]
+            if ev is not None:
+                ev.set()
+                ui.notify("已请求中止批量快照任务", type="warning")
+
+        snap_cancel_btn.on_click(do_cancel_snap)
 
         async def do_snapshot_manual() -> None:
             url = (gh_url_in.value or "").strip()
@@ -363,13 +439,28 @@ def build_workspace_tab(ctx: UIContext) -> None:
 
         async def do_snapshot_all() -> None:
             async def _task() -> None:
-                res = await run.io_bound(controller.snapshot_all_paper_repos, True)
-                ctx.emit("snapshots", "papers", "header", "overview")
-                msg = (
-                    f"批量快照完成：新增 {len(res['succeeded'])} | "
-                    f"跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
-                )
-                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+                ev = threading.Event()
+                snap_cancel_holder[0] = ev
+                snap_cancel_btn.enable()
+                try:
+                    res = await run.io_bound(
+                        controller.snapshot_all_paper_repos, True, 4, None, None, ev
+                    )
+                    ctx.emit("snapshots", "papers", "header", "overview")
+                    suffix = "（已手动中止）" if res.get("cancelled") else ""
+                    msg = (
+                        f"批量快照完成{suffix}：新增 {len(res['succeeded'])} | "
+                        f"跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
+                    )
+                    ui.notify(
+                        msg,
+                        type="positive"
+                        if not res["failed"] and not res.get("cancelled")
+                        else "warning",
+                    )
+                finally:
+                    snap_cancel_holder[0] = None
+                    snap_cancel_btn.disable()
 
             await run_with_button_loading(snap_all_btn, _task)
 

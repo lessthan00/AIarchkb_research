@@ -452,6 +452,53 @@ def cmd_approve(
     console.print(f"[green]Approved & indexed claim:[/green] {claim_id}")
 
 
+@app.command("ai-audit")
+def cmd_ai_audit(
+    paper_id: Annotated[str | None, typer.Option("--paper-id", help="Filter by paper_id")] = None,
+    only_conflicts: Annotated[
+        bool,
+        typer.Option(
+            "--only-conflicts/--all-pending",
+            help="Audit only items with numeric/formula diffs or all pending items",
+        ),
+    ] = True,
+    auto_apply: Annotated[
+        bool,
+        typer.Option(
+            "--auto-apply/--suggest-only",
+            help="Automatically approve/reject based on AI verdict or annotate suggestions only",
+        ),
+    ] = False,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Max pending items to audit in this run (0 = unlimited)"),
+    ] = 0,
+) -> None:
+    """Run independent AI cross-audit on pending review queue items (unattended batch friendly)."""
+    from ai_arch_kb.desktop.controller import DesktopController
+
+    cfg, _perm, _store, _ledger = _ctx()
+    ctrl = DesktopController(cfg)
+    try:
+        res = ctrl.ai_audit_review_queue(
+            paper_id=paper_id,
+            only_conflicts=only_conflicts,
+            auto_apply=auto_apply,
+            limit=max(0, limit),
+        )
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    console.print(
+        f"[green]AI cross-audit finished:[/green] audited={res['audited']} | "
+        f"approved={len(res['approved'])} | rejected={len(res['rejected'])} | "
+        f"needs_human={len(res['needs_human'])} | failed={len(res['failed'])}"
+    )
+    for cid, err in dict(res["failed"]).items():
+        console.print(f"  [red]FAILED {cid}:[/red] {err}")
+
+
 @app.command("search")
 def cmd_search(
     query: Annotated[str, typer.Argument(help="Search query")],

@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
@@ -15,6 +16,8 @@ from typing import Any
 from ai_arch_kb.config import (
     SystemConfig,
     apply_cpu_thread_guardrails,
+    build_provider_preset_settings,
+    fetch_remote_models,
     read_api_settings,
     resolve_llm_endpoint,
     save_api_settings,
@@ -64,6 +67,10 @@ from ai_arch_kb.retrieval.challenger import (
     DirectionChallenger,
     save_challenge_report,
 )
+from ai_arch_kb.retrieval.matrix import (
+    build_evidence_matrix_markdown,
+    save_evidence_matrix_report,
+)
 from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge, MultiHopRetriever
 from ai_arch_kb.schemas import (
     Anchor,
@@ -88,7 +95,12 @@ from ai_arch_kb.workspace.code_search import (
     format_code_reference_markdown,
     search_code_snapshots,
 )
+from ai_arch_kb.workspace.codegen import DeepSeekExperimentCodegen, ExperimentCodegenProtocol
 from ai_arch_kb.workspace.manager import WorkspaceManager
+
+
+class TaskCancelledError(RuntimeError):
+    """Raised when a long-running desktop batch task is gracefully cancelled by the user."""
 
 
 class DesktopController:
@@ -185,6 +197,35 @@ class DesktopController:
         self.ledger.single_call_budget_usd = self.config.single_call_budget_usd
         self.ledger.daily_budget_usd = self.config.daily_budget_usd
         return saved_path
+
+    def fetch_provider_models(self, base_url: str, api_key: str = "") -> list[str]:
+        return fetch_remote_models(base_url=base_url, api_key=api_key)
+
+    def apply_provider_preset(
+        self,
+        preset_id: str,
+        api_key: str,
+        model: str,
+        *,
+        base_url_override: str = "",
+        apply_global: bool = True,
+        apply_tier3: bool = True,
+        apply_roles: list[str] | None = None,
+        env_path: Path | None = None,
+    ) -> Path:
+        payload = build_provider_preset_settings(
+            preset_id=preset_id,
+            api_key=api_key,
+            model=model,
+            base_url_override=base_url_override,
+            apply_global=apply_global,
+            apply_tier3=apply_tier3,
+            apply_roles=apply_roles,
+        )
+        return self.update_api_settings(payload, env_path=env_path)
+
+    def get_ledger_breakdown(self, scope: str = "today") -> dict[str, Any]:
+        return self.ledger.get_breakdown_summary(scope=scope)
 
     def set_chassis_writable(self, writable: bool, reason: str = "desktop panel toggle") -> bool:
         if writable:
@@ -640,6 +681,7 @@ class DesktopController:
         force: bool = False,
         max_chars_per_chunk: int = 4500,
         progress_cb: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
         """Translate full paper.md to Chinese and persist to paper_zh.md in read-only chassis."""
         clean_id = paper_id.strip()
@@ -684,6 +726,8 @@ class DesktopController:
         translated_parts: list[str] = []
         total = len(chunks)
         for idx, chunk in enumerate(chunks, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError(f"Translation cancelled for {clean_id} before chunk {idx}")
             if progress_cb is not None:
                 progress_cb(idx, total)
             translated_parts.append(
@@ -694,6 +738,8 @@ class DesktopController:
                     total_chunks=total,
                 )
             )
+            if cancel_event is not None and cancel_event.is_set() and idx < total:
+                raise TaskCancelledError(f"Translation cancelled for {clean_id} after chunk {idx}")
 
         full_zh = "\n\n".join(translated_parts).strip() + "\n"
         with self.permissions.writable_scope(
@@ -994,6 +1040,7 @@ class DesktopController:
         max_workers: int = 4,
         limit: int | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Batch shallow-clone (--depth 1, code-only) GitHub repos concurrently, P1 first."""
         url_priority: dict[str, tuple[int, str]] = {}
@@ -1037,19 +1084,28 @@ class DesktopController:
         succeeded: list[str] = []
         failed: dict[str, str] = {}
         total_pending = len(pending)
+        cancelled = False
 
-        def _worker(item: tuple[str, str]) -> tuple[str, str, str | None]:
+        def _worker(item: tuple[str, str]) -> tuple[str, str, str | None, bool]:
             rname, target_url = item
+            if cancel_event is not None and cancel_event.is_set():
+                return rname, target_url, None, True
             try:
                 self.snapshot_repo(target_url, code_only=code_only)
-                return rname, target_url, None
+                return rname, target_url, None, False
             except Exception as exc:
-                return rname, target_url, str(exc)
+                return rname, target_url, str(exc), False
 
         workers = max(1, int(max_workers))
         if workers == 1 or total_pending <= 1:
             for done_idx, item in enumerate(pending, start=1):
-                rname, target_url, err = _worker(item)
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                rname, target_url, err, was_cancelled = _worker(item)
+                if was_cancelled:
+                    cancelled = True
+                    break
                 if err is None:
                     succeeded.append(rname)
                 else:
@@ -1061,7 +1117,12 @@ class DesktopController:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [pool.submit(_worker, item) for item in pending]
                 for fut in as_completed(futures):
-                    rname, target_url, err = fut.result()
+                    if fut.cancelled():
+                        continue
+                    rname, target_url, err, was_cancelled = fut.result()
+                    if was_cancelled:
+                        cancelled = True
+                        continue
                     done_idx += 1
                     if err is None:
                         succeeded.append(rname)
@@ -1069,12 +1130,17 @@ class DesktopController:
                         failed[target_url] = err
                     if progress_cb is not None:
                         progress_cb(done_idx, total_pending, rname)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        for rem in futures:
+                            rem.cancel()
 
         return {
             "total": len(ordered_urls),
             "succeeded": succeeded,
             "skipped": skipped,
             "failed": failed,
+            "cancelled": cancelled,
         }
 
     def validate_and_enqueue_claim(self, paper_id: str, claim: ClaimRecord) -> ValidationOutcome:
@@ -1167,6 +1233,9 @@ class DesktopController:
         only_conflicts: bool = True,
         auto_apply: bool = False,
         auditor: ClaimAuditorProtocol | None = None,
+        limit: int = 0,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Run independent AI cross-audit on pending review queue items."""
         active_auditor = auditor
@@ -1197,15 +1266,25 @@ class DesktopController:
                 continue
             candidates.append(item)
 
+        if limit > 0:
+            candidates = candidates[:limit]
+
         audited = 0
         approved_ids: list[str] = []
         rejected_ids: list[str] = []
         needs_human_ids: list[str] = []
         failed: dict[str, str] = {}
         to_upsert: list[ClaimRecord] = []
+        cancelled = False
+        total_candidates = len(candidates)
 
-        for item in candidates:
+        for idx, item in enumerate(candidates, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             cid = item.claim.claim_id
+            if progress_cb is not None:
+                progress_cb(idx, total_candidates, cid)
             try:
                 decision = active_auditor.audit(item)
                 audited += 1
@@ -1237,6 +1316,7 @@ class DesktopController:
             "rejected": rejected_ids,
             "needs_human": needs_human_ids,
             "failed": failed,
+            "cancelled": cancelled,
         }
 
     def batch_extract_claims(
@@ -1246,6 +1326,8 @@ class DesktopController:
         max_claims_per_paper: int = 8,
         skip_extracted: bool = True,
         extractor: ClaimExtractorProtocol | None = None,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Batch-extract candidate ClaimRecords across archived papers with error isolation."""
         existing_pids = {i.claim.paper_id for i in self.review_queue.list_all()}
@@ -1264,7 +1346,14 @@ class DesktopController:
         rejected_total = 0
         failed: dict[str, str] = {}
         processed = 0
-        for pid in selected:
+        cancelled = False
+        total_selected = len(selected)
+        for idx, pid in enumerate(selected, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if progress_cb is not None:
+                progress_cb(idx, total_selected, pid)
             try:
                 rep = self.extract_claims_for_paper(
                     paper_id=pid,
@@ -1282,6 +1371,7 @@ class DesktopController:
             "queued_total": queued_total,
             "rejected_total": rejected_total,
             "failed": failed,
+            "cancelled": cancelled,
         }
 
     def get_anchor_excerpt(self, paper_id: str, anchor_id: str, max_chars: int = 320) -> str:
@@ -1565,6 +1655,110 @@ class DesktopController:
 
     def compare_experiments(self, exp_ids: list[str] | None = None) -> list[dict[str, Any]]:
         return self.workspace.compare_experiments(exp_ids=exp_ids)
+
+    def generate_experiment_template(
+        self,
+        exp_id: str,
+        filename: str = "run.py",
+        overwrite: bool = False,
+    ) -> Path:
+        return self.workspace.generate_benchmark_template(
+            exp_id=exp_id.strip(),
+            filename=filename.strip(),
+            overwrite=overwrite,
+        )
+
+    def generate_experiment_script_from_plan(
+        self,
+        exp_id: str,
+        filename: str = "run.py",
+        overwrite: bool = True,
+        generator: ExperimentCodegenProtocol | None = None,
+    ) -> Path:
+        clean_id = exp_id.strip()
+        plan_md = self.workspace.read_experiment_doc(clean_id, "PLAN.md")
+        if not plan_md.strip():
+            raise ValueError(
+                f"PLAN.md is empty for experiment '{clean_id}'. Write a plan before AI codegen."
+            )
+        active_gen = generator
+        if active_gen is None:
+            ep = resolve_llm_endpoint("tier3", self.config)
+            if not ep.api_key:
+                raise RuntimeError(
+                    "TIER3_API_KEY or DEEPSEEK_API_KEY is not set in .env or environment."
+                )
+            active_gen = DeepSeekExperimentCodegen(
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
+                ledger=self.ledger,
+            )
+        code = active_gen.generate(
+            exp_id=clean_id,
+            plan_markdown=plan_md,
+            max_threads=self.config.max_cpu_threads,
+        )
+        return self.workspace.write_experiment_script(
+            exp_id=clean_id,
+            filename=filename.strip(),
+            content=code,
+            overwrite=overwrite,
+        )
+
+    def append_metrics_to_summary(
+        self,
+        exp_id: str,
+        include_comparison: bool = True,
+        compare_exp_ids: list[str] | None = None,
+    ) -> Path:
+        return self.workspace.append_metrics_to_summary(
+            exp_id=exp_id.strip(),
+            include_comparison=include_comparison,
+            compare_exp_ids=compare_exp_ids,
+        )
+
+    def export_evidence_matrix(
+        self,
+        claims: list[ClaimRecord],
+        topic: str = "",
+        save_to_reports: bool = False,
+    ) -> tuple[str, Path | None]:
+        """Build a cross-paper Markdown comparison matrix and optionally save to runtime/reports."""
+        excerpts: dict[tuple[str, str], str] = {}
+        snap_map = {
+            str(s["repo_name"]).lower(): str(s["local_path"]) for s in self.list_github_snapshots()
+        }
+        code_paths: dict[str, list[str]] = {}
+        seen_pids: set[str] = set()
+        for c in claims:
+            excerpts[(c.paper_id, c.source_anchor)] = self.get_anchor_excerpt(
+                c.paper_id, c.source_anchor
+            )
+            if c.paper_id not in seen_pids:
+                seen_pids.add(c.paper_id)
+                try:
+                    card = self.get_paper_card(c.paper_id, snap_map=snap_map)
+                    pulled = list(dict(card.get("pulled_snapshot_paths") or {}).values())
+                    if pulled:
+                        code_paths[c.paper_id] = [str(p) for p in pulled]
+                except FileNotFoundError:
+                    continue
+
+        md = build_evidence_matrix_markdown(
+            claims,
+            topic=topic,
+            anchor_excerpts=excerpts,
+            code_snapshot_paths=code_paths,
+        )
+        saved_path: Path | None = None
+        if save_to_reports:
+            saved_path = save_evidence_matrix_report(
+                markdown=md,
+                reports_dir=self.config.reports_dir,
+                topic=topic,
+            )
+        return md, saved_path
 
     def run_health_check(self) -> HealthCheckReport:
         return run_kb_health_check(

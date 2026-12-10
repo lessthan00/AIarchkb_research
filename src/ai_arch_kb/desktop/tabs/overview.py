@@ -6,7 +6,12 @@ from typing import Any
 
 from nicegui import run, ui
 
-from ai_arch_kb.desktop.ui_shared import UIContext, open_local_path
+from ai_arch_kb.config import PROVIDER_PRESETS
+from ai_arch_kb.desktop.ui_shared import (
+    UIContext,
+    open_local_path,
+    run_with_button_loading,
+)
 
 
 def build_overview_tab(ctx: UIContext) -> None:
@@ -195,18 +200,206 @@ def build_overview_tab(ctx: UIContext) -> None:
                         "建议优先抽取的高优先级待处理论文：" + ", ".join(rep.next_action_papers)
                     ).classes("text-xs text-sky-300")
 
+    # --- API Ledger Spending Breakdown ---
+    with ui.card().classes("w-full mt-4"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("API 账本消费明细（按任务阶段与模型聚合）").classes("text-base font-semibold")
+            with ui.row().classes("items-center gap-2"):
+                ledger_scope_toggle = ui.toggle(
+                    {"today": "今日消费", "all": "全部历史"},
+                    value="today",
+                ).props("dense no-caps toggle-color=primary")
+                ui.button("刷新账本", on_click=lambda: render_ledger_breakdown()).props(
+                    "dense flat size=sm"
+                )
+
+        ledger_summary_label = ui.label("").classes("text-xs text-slate-300 mt-1")
+        ledger_table_box = ui.column().classes("w-full mt-2")
+
+        def render_ledger_breakdown() -> None:
+            ledger_table_box.clear()
+            scope = str(ledger_scope_toggle.value or "today")
+            summary = controller.get_ledger_breakdown(scope=scope)
+            scope_lbl = f"今日 ({summary['day']})" if scope == "today" else "全部历史"
+            ledger_summary_label.text = (
+                f"{scope_lbl}：共调用 {summary['total_calls']} 次 | "
+                f"输入 {summary['total_input_tokens']:,} tok | "
+                f"输出 {summary['total_output_tokens']:,} tok | "
+                f"累计费用 ${summary['total_cost_usd']:.6f}"
+            )
+            rows = summary["rows"]
+            with ledger_table_box:
+                if not rows:
+                    ui.label("当前时间范围内暂无已提交的 API 消费记录。").classes(
+                        "text-xs text-slate-400"
+                    )
+                    return
+                cols = [
+                    {"name": "stage", "label": "任务阶段 (stage)", "field": "stage"},
+                    {"name": "model", "label": "模型 (model)", "field": "model"},
+                    {"name": "calls", "label": "调用次数", "field": "calls"},
+                    {"name": "input_tokens", "label": "输入 Token", "field": "input_tokens"},
+                    {"name": "output_tokens", "label": "输出 Token", "field": "output_tokens"},
+                    {"name": "cost_usd", "label": "费用 (USD)", "field": "cost_usd"},
+                ]
+                display_rows = [
+                    {
+                        "row_id": f"{r['stage']}::{r['model']}",
+                        "stage": r["stage"],
+                        "model": r["model"],
+                        "calls": r["calls"],
+                        "input_tokens": f"{r['input_tokens']:,}",
+                        "output_tokens": f"{r['output_tokens']:,}",
+                        "cost_usd": f"${r['cost_usd']:.6f}",
+                    }
+                    for r in rows
+                ]
+                ui.table(columns=cols, rows=display_rows, row_key="row_id").classes("w-full").props(
+                    "dense flat bordered"
+                )
+
+        ledger_scope_toggle.on_value_change(lambda _e: render_ledger_breakdown())
+
     # --- Collapsible Per-Task API Key & Model Config ---
     with ui.expansion(
-        "全链路 AI API 与模型配置（支持按任务分别指定，留空自动复用全局默认）",
+        "全链路 AI API 与模型配置（支持 OpenCode.ai 一键配置 & 按任务独立指定）",
         value=not controller.get_status()["deepseek_configured"],
     ).classes("w-full bg-slate-900/70 rounded mt-4"):
         ui.label(
             "配置保存在项目根目录 .env（已被 .gitignore 忽略）。"
-            "下方每个 AI 功能均可单独指定 Key / Base URL / 模型（支持任意 OpenAI 兼容接口）；"
-            "留空则自动沿用「全局默认」配置。"
+            "可先在下方「OpenCode.ai / 服务商快速配置」中填入 Key 并选择模型一键应用，"
+            "也可按任务单独指定不同 Key / Base URL / 模型（留空自动沿用全局默认）。"
         ).classes("text-xs text-slate-400")
         api_cfg = controller.get_api_settings()
         inputs: dict[str, Any] = {}
+
+        # --- OpenCode.ai / Provider Quick Setup Card ---
+        with ui.card().classes("w-full bg-slate-950/60 border border-sky-800/60 mt-2 p-3"):
+            ui.label("OpenCode.ai / 服务商快速配置（支持 Go 包月套餐与 Zen 按量接口）").classes(
+                "text-sm font-semibold text-sky-300"
+            )
+            preset_options = {pid: p.label for pid, p in PROVIDER_PRESETS.items()}
+            init_url = api_cfg.get("OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1")
+            init_preset = "opencode_go"
+            if "/zen/v1" in init_url and "/go/" not in init_url:
+                init_preset = "opencode_zen"
+            elif "api.deepseek.com" in init_url:
+                init_preset = "deepseek_official"
+
+            with ui.row().classes("w-full items-center gap-3 mt-1"):
+                preset_sel = ui.select(
+                    options=preset_options,
+                    value=init_preset,
+                    label="选择服务商 / 套餐端点",
+                ).classes("w-72")
+                inputs["OPENCODE_API_KEY"] = ui.input(
+                    "OpenCode / 服务商 API Key",
+                    value=api_cfg.get("OPENCODE_API_KEY", ""),
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("flex-1")
+                inputs["OPENCODE_BASE_URL"] = ui.input(
+                    "接口 Base URL",
+                    value=init_url or PROVIDER_PRESETS[init_preset].base_url,
+                ).classes("w-64")
+
+            init_models = list(PROVIDER_PRESETS[init_preset].models)
+            saved_oc_model = api_cfg.get("OPENCODE_MODEL", "").strip()
+            if saved_oc_model and saved_oc_model not in init_models:
+                init_models.insert(0, saved_oc_model)
+
+            with ui.row().classes("w-full items-center gap-3 mt-1"):
+                inputs["OPENCODE_MODEL"] = (
+                    ui.select(
+                        options=init_models,
+                        value=saved_oc_model or init_models[0],
+                        label="选择模型（支持直接输入自定义模型 ID）",
+                        with_input=True,
+                    )
+                    .classes("w-72")
+                    .props('new-value-mode="add-unique"')
+                )
+                fetch_models_btn = ui.button("在线拉取可用模型").props("dense color=secondary")
+                apply_tier3_sw = ui.switch("同步应用到三档质询/AI代码生成", value=True)
+                apply_preset_btn = ui.button("一键应用为全局默认并保存").props(
+                    "dense color=primary"
+                )
+
+            def _on_preset_change(e: Any) -> None:
+                pid = str(e.value or "opencode_go")
+                preset = PROVIDER_PRESETS.get(pid)
+                if preset is None:
+                    return
+                inputs["OPENCODE_BASE_URL"].value = preset.base_url
+                opts = list(preset.models)
+                inputs["OPENCODE_MODEL"].options = opts
+                inputs["OPENCODE_MODEL"].value = opts[0]
+                inputs["OPENCODE_MODEL"].update()
+
+            preset_sel.on_value_change(_on_preset_change)
+
+            async def do_fetch_models() -> None:
+                url = str(inputs["OPENCODE_BASE_URL"].value or "").strip()
+                key = str(inputs["OPENCODE_API_KEY"].value or "").strip()
+                if not url:
+                    ui.notify("请先填写接口 Base URL。", type="warning")
+                    return
+
+                async def _task() -> None:
+                    try:
+                        remote = await run.io_bound(controller.fetch_provider_models, url, key)
+                        if not remote:
+                            ui.notify("接口未返回可用模型列表。", type="warning")
+                            return
+                        cur = str(inputs["OPENCODE_MODEL"].value or "").strip()
+                        merged = list(dict.fromkeys(([cur] if cur else []) + remote))
+                        inputs["OPENCODE_MODEL"].options = merged
+                        if not cur or cur not in merged:
+                            inputs["OPENCODE_MODEL"].value = merged[0]
+                        inputs["OPENCODE_MODEL"].update()
+                        ui.notify(f"已拉取 {len(remote)} 个可用模型。", type="positive")
+                    except Exception as exc:
+                        ui.notify(f"拉取模型列表失败: {exc}", type="negative")
+
+                await run_with_button_loading(fetch_models_btn, _task)
+
+            def do_apply_preset() -> None:
+                pid = str(preset_sel.value or "opencode_go")
+                key = str(inputs["OPENCODE_API_KEY"].value or "").strip()
+                url = str(inputs["OPENCODE_BASE_URL"].value or "").strip()
+                model = str(inputs["OPENCODE_MODEL"].value or "").strip()
+                if not key:
+                    ui.notify("请先填写 OpenCode / 服务商 API Key。", type="warning")
+                    return
+                if not model:
+                    ui.notify("请先选择或输入模型 ID。", type="warning")
+                    return
+                try:
+                    saved = controller.apply_provider_preset(
+                        preset_id=pid,
+                        api_key=key,
+                        model=model,
+                        base_url_override=url,
+                        apply_global=True,
+                        apply_tier3=bool(apply_tier3_sw.value),
+                    )
+                    inputs["DEEPSEEK_API_KEY"].value = key
+                    inputs["DEEPSEEK_BASE_URL"].value = url
+                    inputs["TIER1_MODEL"].value = model
+                    if apply_tier3_sw.value:
+                        inputs["TIER3_API_KEY"].value = key
+                        inputs["TIER3_BASE_URL"].value = url
+                        inputs["TIER3_MODEL"].value = model
+                    ctx.emit("header", "overview")
+                    ui.notify(
+                        f"已将 {model} ({url}) 应用并写入 {saved}",
+                        type="positive",
+                    )
+                except Exception as exc:
+                    ui.notify(f"应用配置失败: {exc}", type="negative")
+
+            fetch_models_btn.on_click(do_fetch_models)
+            apply_preset_btn.on_click(do_apply_preset)
 
         ui.label("全局默认配置（所有留空的独立任务均回退至此）").classes(
             "text-xs font-semibold text-sky-300 mt-2"
@@ -294,6 +487,7 @@ def build_overview_tab(ctx: UIContext) -> None:
         refresh_kpis()
         refresh_status_md()
         render_health_panel()
+        render_ledger_breakdown()
 
     ctx.on("overview", refresh_all)
     refresh_all()

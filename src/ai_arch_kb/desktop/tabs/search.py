@@ -86,8 +86,41 @@ def build_search_tab(ctx: UIContext) -> None:
                 selected_evidence_ids.clear()
                 _update_selected_count()
 
+            def _export_matrix(save_file: bool) -> None:
+                chosen = [c for c in last_evidence if c.claim_id in selected_evidence_ids]
+                if not chosen:
+                    ui.notify("请先至少勾选 1 条证据再导出对比矩阵。", type="warning")
+                    return
+                topic = (challenge_dir_in.value or q_input.value or "").strip()
+                try:
+                    md, saved_p = controller.export_evidence_matrix(
+                        claims=chosen,
+                        topic=topic,
+                        save_to_reports=save_file,
+                    )
+                    if save_file and saved_p is not None:
+                        refresh_history_reports()
+                        ui.notify(
+                            f"已导出 {len(chosen)} 条证据对比矩阵到 {saved_p.name}",
+                            type="positive",
+                        )
+                    else:
+                        copy_to_clipboard(
+                            md, f"已复制 {len(chosen)} 条跨论文证据对比矩阵 Markdown 到剪贴板"
+                        )
+                except Exception as exc:
+                    ui.notify(f"导出对比矩阵失败: {exc}", type="negative")
+
             ui.button("全选", on_click=_sel_all).props("dense flat size=sm")
             ui.button("清空", on_click=_sel_none).props("dense flat size=sm")
+            ui.button(
+                "复制对比矩阵 MD",
+                on_click=lambda: _export_matrix(False),
+            ).props("dense color=secondary size=sm")
+            ui.button(
+                "导出矩阵到 runtime/reports",
+                on_click=lambda: _export_matrix(True),
+            ).props("dense color=teal size=sm")
 
     async def do_search() -> None:
         query = (q_input.value or "").strip()

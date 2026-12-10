@@ -177,3 +177,50 @@ class BudgetLedger:
             )
         )
         self._write_snapshot_atomic(self._compute_snapshot())
+
+    def get_breakdown(self, day: str | None = "today") -> list[dict[str, Any]]:
+        """Aggregate committed API calls, tokens, and USD spend by (stage, model)."""
+        target_day = self._today() if day == "today" else day
+        buckets: dict[tuple[str, str], dict[str, Any]] = {}
+        for ev in self._read_events():
+            if ev.event_type != "commit":
+                continue
+            if target_day is not None and ev.day != target_day:
+                continue
+            stage = ev.stage or "unknown"
+            model = ev.model or "unknown"
+            key = (stage, model)
+            if key not in buckets:
+                buckets[key] = {
+                    "stage": stage,
+                    "model": model,
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                }
+            b = buckets[key]
+            b["calls"] = int(b["calls"]) + 1
+            b["input_tokens"] = int(b["input_tokens"]) + int(ev.input_tokens)
+            b["output_tokens"] = int(b["output_tokens"]) + int(ev.output_tokens)
+            b["total_tokens"] = int(b["input_tokens"]) + int(b["output_tokens"])
+            b["cost_usd"] = round(float(b["cost_usd"]) + float(ev.actual_cost_usd), 6)
+
+        rows = list(buckets.values())
+        rows.sort(key=lambda r: (-float(r["cost_usd"]), -int(r["calls"]), str(r["stage"])))
+        return rows
+
+    def get_breakdown_summary(self, scope: str = "today") -> dict[str, Any]:
+        """Return aggregated ledger breakdown rows plus totals for 'today' or 'all'."""
+        day_filter: str | None = "today" if scope == "today" else None
+        rows = self.get_breakdown(day=day_filter)
+        return {
+            "scope": "today" if scope == "today" else "all",
+            "day": self._today() if scope == "today" else "all",
+            "total_calls": sum(int(r["calls"]) for r in rows),
+            "total_input_tokens": sum(int(r["input_tokens"]) for r in rows),
+            "total_output_tokens": sum(int(r["output_tokens"]) for r in rows),
+            "total_cost_usd": round(sum(float(r["cost_usd"]) for r in rows), 6),
+            "rows": rows,
+        }

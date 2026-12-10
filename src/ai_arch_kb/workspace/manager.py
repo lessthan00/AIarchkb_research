@@ -451,3 +451,224 @@ class WorkspaceManager:
                 row[key] = m.custom_metrics.get(key, "")
             rows.append(row)
         return rows
+
+    def _resolve_script_path(self, exp_id: str, filename: str) -> Path:
+        clean_name = filename.strip()
+        if not clean_name or not clean_name.endswith(".py"):
+            raise ValueError(f"Experiment script must be a .py file; got: {filename}")
+        exp_dir = self._exp_dir(exp_id).resolve()
+        if not exp_dir.exists() or not exp_dir.is_dir():
+            raise FileNotFoundError(f"Experiment workspace not found: {exp_dir}")
+        target = (exp_dir / clean_name).resolve()
+        try:
+            target.relative_to(exp_dir)
+        except ValueError as exc:
+            raise ValueError(
+                f"Script path escapes outside experiment workspace: {filename}"
+            ) from exc
+        return target
+
+    def write_experiment_script(
+        self,
+        exp_id: str,
+        filename: str,
+        content: str,
+        overwrite: bool = True,
+    ) -> Path:
+        """Atomically write a Python script strictly inside the experiment workspace."""
+        target = self._resolve_script_path(exp_id, filename)
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"Experiment script already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+        return target
+
+    def generate_benchmark_template(
+        self,
+        exp_id: str,
+        filename: str = "run.py",
+        overwrite: bool = False,
+    ) -> Path:
+        """Generate a CPU-guardrailed minimal benchmark script template with METRIC JSON output."""
+        template = f'''"""Minimal CPU-only benchmark template for experiment: {exp_id}."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import tracemalloc
+
+MAX_CPU_THREADS = {self.max_threads}
+
+
+def enforce_cpu_guardrails(max_threads: int = MAX_CPU_THREADS) -> dict[str, int]:
+    """Verify and enforce single-machine CPU thread limits."""
+    applied: dict[str, int] = {{}}
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "TORCH_NUM_THREADS",
+    ):
+        raw = os.environ.get(var, str(max_threads))
+        try:
+            val = min(int(raw), max_threads)
+        except ValueError:
+            val = max_threads
+        os.environ[var] = str(val)
+        applied[var] = val
+    return applied
+
+
+def run_baseline(n: int = 20000) -> float:
+    """Replace with baseline architecture mechanism."""
+    acc = 0.0
+    for i in range(1, n + 1):
+        acc += (i * 0.5) / (i + 1.0)
+    return acc
+
+
+def run_candidate(n: int = 20000) -> float:
+    """Replace with proposed candidate mechanism."""
+    return sum((i * 0.5) / (i + 1.0) for i in range(1, n + 1))
+
+
+def main() -> None:
+    threads = enforce_cpu_guardrails()
+    print(f"[guardrails] CPU threads: {{threads}}")
+
+    tracemalloc.start()
+
+    t0 = time.perf_counter()
+    base_val = run_baseline()
+    baseline_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    cand_val = run_candidate()
+    candidate_ms = (time.perf_counter() - t1) * 1000.0
+
+    _cur, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    speedup = round(baseline_ms / candidate_ms, 3) if candidate_ms > 0 else 0.0
+    metrics = {{
+        "baseline_ms": round(baseline_ms, 3),
+        "candidate_ms": round(candidate_ms, 3),
+        "speedup": speedup,
+        "peak_py_kb": round(peak_bytes / 1024.0, 2),
+        "delta": round(abs(base_val - cand_val), 9),
+    }}
+    print("METRIC:" + json.dumps(metrics, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+'''
+        return self.write_experiment_script(
+            exp_id=exp_id,
+            filename=filename,
+            content=template,
+            overwrite=overwrite,
+        )
+
+    @staticmethod
+    def format_metrics_markdown(
+        metrics: ExperimentRunMetrics,
+        comparison_rows: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Format latest ExperimentRunMetrics and optional comparison table as Markdown."""
+        status_txt = "PASS" if metrics.exit_code == 0 and not metrics.timed_out else "FAIL/TIMEOUT"
+        lines: list[str] = [
+            f"### 实测记录 ({metrics.timestamp[:19]} UTC · `{metrics.script}`)",
+            "",
+            (
+                f"- **运行状态**：`{status_txt}`"
+                f"（exit={metrics.exit_code}, timed_out={metrics.timed_out}）"
+            ),
+            (
+                f"- **耗时 / 线程护栏**：`{metrics.duration_sec}s`"
+                f"（`<= {metrics.cpu_thread_limit}` CPU threads）"
+            ),
+            (
+                f"- **内存占用**：峰值 RSS `{metrics.peak_rss_mb} MB` / "
+                f"结束 RSS `{metrics.final_rss_mb} MB`"
+            ),
+        ]
+        if metrics.custom_metrics:
+            lines.append("- **核心指标 (`METRIC`)**：")
+            for k, v in sorted(metrics.custom_metrics.items()):
+                lines.append(f"  - `{k}`: `{v}`")
+
+        if comparison_rows:
+            base_cols = ["exp_id", "script", "exit_code", "duration_sec", "peak_rss_mb"]
+            extra_cols = [
+                k
+                for k in comparison_rows[0]
+                if k
+                not in set(base_cols)
+                | {"timed_out", "cpu_thread_limit", "final_rss_mb", "timestamp"}
+            ]
+            cols = base_cols + extra_cols
+            lines.extend(["", "#### 多实验横向对比", ""])
+            lines.append("| " + " | ".join(cols) + " |")
+            lines.append("| " + " | ".join("---" for _ in cols) + " |")
+            for row in comparison_rows:
+                vals = [str(row.get(c, "")).replace("|", r"\|") for c in cols]
+                lines.append("| " + " | ".join(vals) + " |")
+
+        return "\n".join(lines).rstrip() + "\n"
+
+    def append_metrics_to_summary(
+        self,
+        exp_id: str,
+        include_comparison: bool = True,
+        compare_exp_ids: list[str] | None = None,
+    ) -> Path:
+        """Append latest metrics.json and optional comparison table into summary.md Findings."""
+        metrics = self.load_experiment_metrics(exp_id)
+        if metrics is None:
+            raise FileNotFoundError(
+                f"metrics.json not found for experiment '{exp_id}'. Run a script first."
+            )
+
+        comp_rows = (
+            self.compare_experiments(exp_ids=compare_exp_ids) if include_comparison else None
+        )
+        block = self.format_metrics_markdown(metrics, comparison_rows=comp_rows).strip()
+
+        existing = self.read_experiment_doc(exp_id, "summary.md")
+        if not existing.strip():
+            existing = (
+                f"# Experiment: {exp_id}\n\n"
+                "## Hypothesis\n\n"
+                "## Scale Boundary (CPU-only)\n\n"
+                "## Findings\n"
+            )
+
+        lines = existing.splitlines()
+        findings_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if line.strip().lower() == "## findings":
+                findings_idx = idx
+                break
+
+        if findings_idx is None:
+            updated = existing.rstrip() + "\n\n## Findings\n\n" + block + "\n"
+        else:
+            next_h2_idx: int | None = None
+            for idx in range(findings_idx + 1, len(lines)):
+                if lines[idx].startswith("## "):
+                    next_h2_idx = idx
+                    break
+            if next_h2_idx is None:
+                updated = existing.rstrip() + "\n\n" + block + "\n"
+            else:
+                before = "\n".join(lines[:next_h2_idx]).rstrip()
+                after = "\n".join(lines[next_h2_idx:]).lstrip("\n")
+                updated = f"{before}\n\n{block}\n\n{after}\n"
+
+        return self.write_experiment_doc(exp_id, "summary.md", updated)

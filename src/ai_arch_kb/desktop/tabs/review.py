@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from nicegui import run, ui
 
 from ai_arch_kb.desktop.ui_shared import (
@@ -46,34 +48,62 @@ def build_review_tab(ctx: UIContext) -> None:
         only_conflict_sw = ui.switch("仅 AI 审冲突项", value=True)
         auto_apply_sw = ui.switch("AI 自动执行过审/驳回", value=False)
         ai_audit_btn = ui.button("AI 交叉二审").props("dense color=indigo")
+        cancel_audit_btn = ui.button("中止二审").props("dense flat color=negative")
+        cancel_audit_btn.disable()
         ui.button("刷新", on_click=lambda: render_review_queue()).props("dense flat")
 
     review_stats_label = ui.label("").classes("text-xs text-sky-300 mt-1")
     review_container = ui.column().classes("w-full gap-3 mt-2")
+    audit_cancel_holder: list[threading.Event | None] = [None]
+
+    def do_cancel_audit() -> None:
+        ev = audit_cancel_holder[0]
+        if ev is not None:
+            ev.set()
+            review_stats_label.text = "正在优雅中止 AI 二审（已完成项将自动保留）..."
+            ui.notify("已请求中止 AI 二审", type="warning")
+
+    cancel_audit_btn.on_click(do_cancel_audit)
 
     async def do_ai_audit() -> None:
         async def _task() -> None:
+            cancel_ev = threading.Event()
+            audit_cancel_holder[0] = cancel_ev
+            cancel_audit_btn.enable()
             review_stats_label.text = (
                 "正在调用「AI 结论二审」配置的模型对照原文摘录交叉核验待审结论..."
             )
+
+            def _on_prog(idx: int, total: int, cid: str) -> None:
+                review_stats_label.text = f"AI 交叉二审进度：{idx} / {total}（{cid}）..."
+
             try:
                 res = await run.io_bound(
                     controller.ai_audit_review_queue,
                     str(rev_pid_filter.value or "") or None,
                     bool(only_conflict_sw.value),
                     bool(auto_apply_sw.value),
+                    None,
+                    0,
+                    _on_prog,
+                    cancel_ev,
                 )
+                suffix = "（已手动中止）" if res.get("cancelled") else ""
                 msg = (
-                    f"AI 二审完成：共审 {res['audited']} 条 | "
+                    f"AI 二审完成{suffix}：共审 {res['audited']} 条 | "
                     f"自动过审 {len(res['approved'])} 条 | "
                     f"自动驳回 {len(res['rejected'])} 条 | "
                     f"存疑待人工 {len(res['needs_human'])} 条 | "
                     f"失败 {len(res['failed'])} 条"
                 )
                 ctx.emit("review", "header", "overview")
-                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+                ok_audit = not res["failed"] and not res.get("cancelled")
+                ui.notify(msg, type="positive" if ok_audit else "warning")
             except Exception as exc:
                 ui.notify(f"AI 二审失败: {exc}", type="negative")
+            finally:
+                audit_cancel_holder[0] = None
+                cancel_audit_btn.disable()
 
         await run_with_button_loading(ai_audit_btn, _task)
 
