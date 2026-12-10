@@ -63,7 +63,7 @@ def build_review_tab(ctx: UIContext) -> None:
                         "text-slate-300 text-sm"
                     )
                     ui.label(
-                        "请先在「论文库与导入」点击「批量抽取 5 篇结论」或单篇「一档抽取结论」，"
+                        "请先在「论文库与导入」点击「批量抽取未抽取论文」或单篇「一档抽取结论」，"
                         "抽取出的结构化结论将自动出现在这里等待入库审核。"
                     ).classes("text-xs text-slate-400")
                     ui.button(

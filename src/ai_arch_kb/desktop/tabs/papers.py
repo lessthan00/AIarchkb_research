@@ -14,6 +14,7 @@ from ai_arch_kb.desktop.ui_shared import (
     render_markdown_with_math_html,
     run_with_button_loading,
 )
+from ai_arch_kb.ledger import BudgetExceededError
 
 
 def build_papers_tab(ctx: UIContext) -> None:
@@ -657,9 +658,9 @@ def build_papers_tab(ctx: UIContext) -> None:
                 "font-semibold"
             )
             with ui.row().classes("gap-2"):
-                batch_extract_btn = ui.button("批量抽取 5 篇结论").props("dense color=accent")
+                batch_extract_btn = ui.button("批量抽取未抽取论文").props("dense color=accent")
                 batch_snap_btn = ui.button("一键拉取全部纯代码快照").props("dense color=teal")
-                batch_trans_btn = ui.button("批量全文翻译 (5 篇)").props("dense color=indigo")
+                batch_trans_btn = ui.button("批量全文翻译未翻译论文").props("dense color=indigo")
                 batch_reparse_btn = ui.button("批量重解析").props("dense flat")
                 ui.button("刷新", on_click=lambda: render_paper_cards()).props("dense flat")
 
@@ -667,15 +668,49 @@ def build_papers_tab(ctx: UIContext) -> None:
 
         async def do_batch_extract() -> None:
             async def _task() -> None:
-                batch_progress_label.text = "正在批量抽取最多 5 篇未抽取论文（一档模型）..."
-                res = await run.io_bound(controller.batch_extract_claims, None, 5, 8, True)
+                queued_pids = {i.claim.paper_id for i in controller.list_review_queue()}
+                indexed_pids = {c.paper_id for c in controller.store.list_claims()}
+                extracted_pids = queued_pids | indexed_pids
+                cards = controller.list_paper_cards()
+                candidates = [
+                    c
+                    for c in cards
+                    if not c.get("is_empty_stub") and str(c["paper_id"]) not in extracted_pids
+                ]
+                candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
+                target_pids = [str(c["paper_id"]) for c in candidates]
+                if not target_pids:
+                    ui.notify("所有有效论文均已完成抽取。", type="info")
+                    return
+
+                processed = 0
+                queued_total = 0
+                failed: dict[str, str] = {}
+                budget_stopped = False
+                for idx, pid in enumerate(target_pids, start=1):
+                    batch_progress_label.text = (
+                        f"正在抽取未抽取论文 {idx} / {len(target_pids)}（{pid}）..."
+                    )
+                    try:
+                        rep = await run.io_bound(controller.extract_claims_for_paper, pid, 8)
+                        processed += 1
+                        queued_total += len(rep.queued_items)
+                        ctx.emit("review", "header")
+                    except BudgetExceededError as exc:
+                        budget_stopped = True
+                        ui.notify(f"触发预算熔断，已停止继续抽取: {exc}", type="warning")
+                        break
+                    except Exception as exc:
+                        failed[pid] = str(exc)
+
+                suffix = "（触发预算上限已暂停）" if budget_stopped else ""
                 msg = (
-                    f"批量抽取完成：处理 {res['processed']} 篇 | 跳过 {res['skipped']} 篇 | "
-                    f"入审阅队列 {res['queued_total']} 条 | 失败 {len(res['failed'])} 篇"
+                    f"批量抽取完成{suffix}：处理 {processed} / {len(target_pids)} 篇 | "
+                    f"入审核队列 {queued_total} 条 | 失败 {len(failed)} 篇"
                 )
                 batch_progress_label.text = msg
                 ctx.emit("review", "header", "overview")
-                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+                ui.notify(msg, type="positive" if not failed and not budget_stopped else "warning")
 
             await run_with_button_loading(batch_extract_btn, _task)
 
@@ -710,11 +745,15 @@ def build_papers_tab(ctx: UIContext) -> None:
         async def do_batch_translate() -> None:
             async def _task() -> None:
                 cards = controller.list_paper_cards(intro_filter="no_zh_full")
-                missing = [str(c["paper_id"]) for c in cards if not c.get("is_empty_stub")][:5]
+                candidates = [c for c in cards if not c.get("is_empty_stub")]
+                candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
+                missing = [str(c["paper_id"]) for c in candidates]
                 if not missing:
                     ui.notify("所有有效论文均已生成中文全文 (paper_zh.md)。", type="info")
                     return
                 done = 0
+                failed: dict[str, str] = {}
+                budget_stopped = False
                 for idx, pid in enumerate(missing, start=1):
                     batch_progress_label.text = (
                         f"正在全文翻译 {idx} / {len(missing)}（{pid} → paper_zh.md）..."
@@ -724,14 +763,21 @@ def build_papers_tab(ctx: UIContext) -> None:
                             controller.translate_paper_full, pid, None, False, 4500, None
                         )
                         done += 1
-                    except Exception as exc:
-                        ui.notify(f"全文翻译 {pid} 失败: {exc}", type="negative")
+                        ctx.emit("header")
+                    except BudgetExceededError as exc:
+                        budget_stopped = True
+                        ui.notify(f"触发预算熔断，已停止继续翻译: {exc}", type="warning")
                         break
-                batch_progress_label.text = (
-                    f"已完成 {done} / {len(missing)} 篇论文全文翻译并落盘 paper_zh.md"
+                    except Exception as exc:
+                        failed[pid] = str(exc)
+                suffix = "（触发预算上限已暂停）" if budget_stopped else ""
+                msg = (
+                    f"批量全文翻译完成{suffix}：成功 {done} / {len(missing)} 篇"
+                    f"（已存 paper_zh.md） | 失败 {len(failed)} 篇"
                 )
+                batch_progress_label.text = msg
                 ctx.emit("papers", "header", "overview")
-                ui.notify(batch_progress_label.text, type="positive")
+                ui.notify(msg, type="positive" if not failed and not budget_stopped else "warning")
 
             await run_with_button_loading(batch_trans_btn, _task)
 
