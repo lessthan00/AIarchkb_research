@@ -22,7 +22,6 @@ from ai_arch_kb.ingest.arxiv_discovery import (
 from ai_arch_kb.ingest.arxiv_fetcher import load_arxiv_csv
 from ai_arch_kb.ingest.paper_summary import (
     DeepSeekIntroTranslator,
-    PaperSummaryCache,
     extract_first_paragraph,
 )
 from ai_arch_kb.ledger import BudgetLedger
@@ -198,7 +197,7 @@ def test_paper_first_paragraph_extraction_translation_and_rich_desktop_card(
     assert card["needs_review"] is True
     assert card["warning_count"] >= 2
     assert "93.3%" in card["zh_intro"]
-    assert isinstance(PaperSummaryCache(temp_runtime / "staging" / "paper_summaries.json"), object)
+    assert (temp_runtime / "staging" / "paper_summaries.json").exists()
 
     # Search & format/intro filters on imported paper cards
     assert len(ctrl.list_paper_cards(query="2502.00001")) == 1

@@ -118,6 +118,69 @@ def test_stage2_hybrid_search_rrf_fuses_bm25_and_cached_embeddings(
     assert embed_calls == first_call_count + 1
 
 
+def test_stage2_rrf_ranks_dual_bm25_and_vector_match_above_single_channel(
+    temp_runtime: Path,
+    temp_external_store: Path,
+) -> None:
+    perm = PermissionController(temp_runtime / "readonly_chassis")
+    store = KnowledgeStore(
+        db_dir=temp_runtime / "readonly_chassis" / "lancedb",
+        permission_controller=perm,
+    )
+    claims = [
+        ClaimRecord(
+            claim_id="c-bm25-only",
+            paper_id="p1",
+            claim_type="mechanism",
+            mechanism="RoPE rotary positional embedding frequency scaling",
+            result="Extends context window",
+            source_anchor="s1",
+            scale_boundary="7B",
+        ),
+        ClaimRecord(
+            claim_id="c-vec-only",
+            paper_id="p2",
+            claim_type="mechanism",
+            mechanism="Sinusoidal phase angle interpolation for long sequences",
+            result="Improves extrapolation",
+            source_anchor="s2",
+            scale_boundary="7B",
+        ),
+        ClaimRecord(
+            claim_id="c-both",
+            paper_id="p3",
+            claim_type="mechanism",
+            mechanism="RoPE rotary positional embedding with NTK-aware phase scaling",
+            result="Best long-context extrapolation",
+            source_anchor="s3",
+            scale_boundary="7B",
+        ),
+    ]
+    with perm.writable_scope("seed 3-way rrf"):
+        store.upsert_claims(claims)
+
+    cache = EmbeddingCache(temp_external_store / "rrf_cache.json")
+
+    def fake_embed(text: str) -> list[float]:
+        if "NTK-aware" in text or text == "RoPE rotary":
+            return [1.0, 0.0]
+        if "Sinusoidal" in text:
+            return [0.95, 0.1]
+        return [0.0, 1.0]
+
+    resp = store.search_hybrid_detailed(
+        query="RoPE rotary",
+        embed_fn=fake_embed,
+        cache=cache,
+        limit=3,
+    )
+    # c-both hits BOTH BM25 and Vector -> highest combined RRF score
+    assert resp.hits[0].claim.claim_id == "c-both"
+    assert resp.hits[0].bm25_rank is not None
+    assert resp.hits[0].vector_rank == 1
+    assert resp.hits[0].rrf_score > resp.hits[1].rrf_score
+
+
 def test_desktop_controller_loads_saved_challenge_report_history(
     temp_runtime: Path,
     temp_external_store: Path,

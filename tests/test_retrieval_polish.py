@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ai_arch_kb.config import SystemConfig
 from ai_arch_kb.desktop.controller import DesktopController
 from ai_arch_kb.permissions import PermissionController
@@ -103,10 +105,36 @@ def test_bm25_partial_substring_fallback_recovers_missed_tokens(
     )
     _seed_claims(store, perm)
 
-    # Partial token / mixed CJK+ASCII query where FTS alone can return 0 hits
-    hits = store.search_bm25(query="低秩 d_c=512", limit=5)
+    # Mid-word substring ("tention") that stemmed FTS misses -> explicitly triggers fallback
+    hits, used_fallback = store.search_bm25_with_meta(query="tention", limit=5)
+    assert used_fallback is True
     assert len(hits) >= 1
     assert hits[0].claim_id == "c-mech-1"
+
+    # Normal English FTS query does NOT use fallback
+    fts_hits, fts_fallback = store.search_bm25_with_meta(query="KV cache", limit=5)
+    assert fts_fallback is False
+    assert len(fts_hits) >= 1
+
+
+def test_retrieval_handles_empty_query_empty_db_and_quoted_paper_id(
+    temp_runtime: Path,
+) -> None:
+    perm = PermissionController(temp_runtime / "readonly_chassis")
+    store = KnowledgeStore(
+        db_dir=temp_runtime / "readonly_chassis" / "lancedb",
+        permission_controller=perm,
+    )
+    # Empty DB returns cleanly without raising
+    assert store.search_bm25("KV cache") == []
+    assert store.list_claims() == []
+
+    _seed_claims(store, perm)
+    # Empty / whitespace query returns []
+    assert store.search_bm25("") == []
+    assert store.search_bm25("   ") == []
+    # Single quote in paper_id is escaped safely without SQL error
+    assert store.search_bm25("KV cache", paper_id="2502'00001") == []
 
 
 def test_hybrid_search_detailed_returns_ranks_cosine_and_cache_stats(
@@ -152,10 +180,11 @@ def test_hybrid_search_detailed_returns_ranks_cosine_and_cache_stats(
     assert detailed2.cache_misses == 0
 
 
-def test_desktop_controller_search_detailed_attaches_anchor_source_excerpt(
+def test_desktop_controller_search_detailed_all_three_modes_and_errors(
     temp_runtime: Path,
     temp_external_store: Path,
     sample_html: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = SystemConfig(
         runtime_root=temp_runtime,
@@ -170,6 +199,7 @@ def test_desktop_controller_search_detailed_attaches_anchor_source_excerpt(
     ctrl.ingest_local_html("2502.00001", html_file)
     _seed_claims(ctrl.store, ctrl.permissions)
 
+    # 1. Stage-1 BM25 mode
     res = ctrl.search_detailed(
         query="KV cache",
         mode="bm25",
@@ -177,6 +207,53 @@ def test_desktop_controller_search_detailed_attaches_anchor_source_excerpt(
         claim_type="result",
     )
     assert res.mode == "bm25"
+    assert res.used_fallback is False
     assert len(res.hits) == 1
     assert res.hits[0].claim.claim_id == "c-res-1"
     assert "93.3%" in res.hits[0].source_excerpt
+
+    # 2. Missing API keys raise clear errors for multihop & hybrid
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
+        ctrl.search_detailed(query="KV cache", mode="multihop")
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        ctrl.search_detailed(query="KV cache", mode="hybrid")
+
+    # 3. SAG2 multi-hop mode through search_detailed (with stubbed judge)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-ds-key")
+    monkeypatch.setattr(
+        "ai_arch_kb.desktop.controller.DeepSeekBatchJudge",
+        lambda **_kw: _FakeJudge(),
+    )
+    mh_res = ctrl.search_detailed(
+        query="KV cache",
+        mode="multihop",
+        limit=5,
+        claim_type="mechanism",
+        max_hops=2,
+    )
+    assert mh_res.mode == "multihop"
+    assert mh_res.hops_executed == 2
+    assert len(mh_res.executed_queries) >= 2
+    assert len(mh_res.hits) == 1
+    assert mh_res.hits[0].reason != ""
+    assert "d_c = 512" in mh_res.hits[0].source_excerpt
+
+    # 4. Stage-2 hybrid mode through search_detailed (with stubbed embedder)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-oai-key")
+    monkeypatch.setattr(
+        "ai_arch_kb.desktop.controller.OpenAIEmbeddingClient",
+        lambda **_kw: lambda txt: [1.0, 0.0] if "93.3%" in txt else [0.1, 0.9],
+    )
+    hyb_res = ctrl.search_detailed(
+        query="93.3%",
+        mode="hybrid",
+        limit=5,
+        claim_type="result",
+    )
+    assert hyb_res.mode == "hybrid"
+    assert len(hyb_res.hits) == 1
+    assert hyb_res.hits[0].rrf_score > 0.0
+    assert "93.3%" in hyb_res.hits[0].source_excerpt
+    assert hyb_res.cache_misses == 1

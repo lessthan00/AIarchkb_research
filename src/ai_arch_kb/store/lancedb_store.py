@@ -313,19 +313,20 @@ class KnowledgeStore:
         scored.sort(key=lambda pair: (-pair[0], pair[1].source_priority, pair[1].claim_id))
         return [c for _score, c in scored[:limit]]
 
-    def search_bm25(
+    def search_bm25_with_meta(
         self,
         query: str,
         limit: int = 15,
         paper_id: str | None = None,
         max_source_priority: int | None = None,
         claim_type: str | None = None,
-    ) -> list[ClaimRecord]:
-        if not self.db_dir.exists():
-            return []
+    ) -> tuple[list[ClaimRecord], bool]:
+        """Run Stage-1 BM25 FTS search, returning (claims, used_substring_fallback)."""
+        if not query.strip() or not self.db_dir.exists():
+            return [], False
         db = lancedb.connect(str(self.db_dir))
         if not self._has_table(db):
-            return []
+            return [], False
         table = db.open_table(self.TABLE_NAME)
 
         search_builder = table.search(query, query_type="fts")
@@ -339,14 +340,32 @@ class KnowledgeStore:
 
         rows: list[dict[str, Any]] = search_builder.limit(limit).to_list()
         if rows:
-            return [self._row_to_claim(r) for r in rows]
-        return self._substring_fallback(
+            return [self._row_to_claim(r) for r in rows], False
+        fallback = self._substring_fallback(
             query=query,
             limit=limit,
             paper_id=paper_id,
             max_source_priority=max_source_priority,
             claim_type=claim_type,
         )
+        return fallback, len(fallback) > 0
+
+    def search_bm25(
+        self,
+        query: str,
+        limit: int = 15,
+        paper_id: str | None = None,
+        max_source_priority: int | None = None,
+        claim_type: str | None = None,
+    ) -> list[ClaimRecord]:
+        claims, _used_fallback = self.search_bm25_with_meta(
+            query=query,
+            limit=limit,
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
+        return claims
 
     def list_claims(
         self,

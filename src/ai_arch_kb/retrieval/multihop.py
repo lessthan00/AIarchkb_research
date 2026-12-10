@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -13,6 +14,12 @@ from ai_arch_kb.schemas import ClaimRecord, HopJudgment, MultiHopResult
 from ai_arch_kb.store.lancedb_store import KnowledgeStore
 
 _FORBIDDEN_THINKING_MARKERS = ("reasoner", "r1", "o1", "o3", "thinking")
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_json_fence(raw: str) -> str:
+    match = _JSON_FENCE_RE.match(raw)
+    return match.group(1) if match else raw.strip()
 
 
 def validate_tier1_model(model_name: str) -> None:
@@ -43,11 +50,16 @@ class DeepSeekBatchJudge(BatchJudgeProtocol):
         base_url: str = "https://api.deepseek.com/v1",
         model: str = "deepseek-chat",
         ledger: BudgetLedger | None = None,
+        estimated_cost_usd: float = 0.01,
+        client: Any | None = None,
     ) -> None:
         validate_tier1_model(model)
         self.model = model
         self.ledger = ledger
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.estimated_cost_usd = estimated_cost_usd
+        self.client: Any = (
+            client if client is not None else OpenAI(api_key=api_key, base_url=base_url)
+        )
 
     def judge_batch(self, query: str, candidates: list[ClaimRecord]) -> HopJudgment:
         candidate_payload = [
@@ -79,7 +91,7 @@ class DeepSeekBatchJudge(BatchJudgeProtocol):
             tx_id = self.ledger.pre_deduct(
                 model=self.model,
                 stage="multihop_batch_judge",
-                estimated_cost_usd=0.01,
+                estimated_cost_usd=self.estimated_cost_usd,
             )
 
         try:
@@ -93,7 +105,7 @@ class DeepSeekBatchJudge(BatchJudgeProtocol):
                 temperature=0.0,
             )
             content = response.choices[0].message.content or "{}"
-            judgment = HopJudgment.model_validate_json(content)
+            judgment = HopJudgment.model_validate_json(_strip_json_fence(content))
 
             if self.ledger is not None and tx_id is not None:
                 usage: Any = response.usage

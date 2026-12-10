@@ -75,6 +75,44 @@ def test_challenger_validates_citations_against_converged_evidence() -> None:
     assert len(report.counter_arguments) >= 1
 
 
+def test_challenger_rejects_hallucinated_citations_and_empty_counter_arguments() -> None:
+    evidence = [
+        ClaimRecord(
+            claim_id="c1",
+            paper_id="2502.00001",
+            claim_type="result",
+            mechanism="MLA low-rank KV",
+            result="93.3% KV cache reduction",
+            source_anchor="sec-method",
+            scale_boundary="7B model, 128K context",
+        )
+    ]
+
+    bad_citation_challenger = DirectionChallenger(
+        llm_callable=lambda _p: ChallengeReport(
+            feasibility="Feasible.",
+            conflicts=[],
+            counter_arguments=["Has overhead."],
+            small_scale_experiment_plan=["Run benchmark."],
+            cited_claim_ids=["c1", "c-hallucinated-999"],
+        )
+    )
+    with pytest.raises(ValueError, match="unknown claim_ids"):
+        bad_citation_challenger.evaluate("Test MLA", evidence)
+
+    sycophantic_challenger = DirectionChallenger(
+        llm_callable=lambda _p: ChallengeReport(
+            feasibility="Everything looks great!",
+            conflicts=[],
+            counter_arguments=[],
+            small_scale_experiment_plan=["Run benchmark."],
+            cited_claim_ids=["c1"],
+        )
+    )
+    with pytest.raises(ValueError, match="counter_argument"):
+        sycophantic_challenger.evaluate("Test MLA", evidence)
+
+
 class _FakeReasonerCompletions:
     def __init__(self, content: str, fail: bool = False) -> None:
         self.content = content

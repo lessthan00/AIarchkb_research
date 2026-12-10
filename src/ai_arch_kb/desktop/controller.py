@@ -998,7 +998,7 @@ class DesktopController:
                 )
             return resp
 
-        bm25_claims = self.store.search_bm25(
+        bm25_claims, used_fallback = self.store.search_bm25_with_meta(
             query=query,
             limit=limit,
             paper_id=clean_pid,
@@ -1019,6 +1019,7 @@ class DesktopController:
             query=query,
             hits=hits,
             executed_queries=[query],
+            used_fallback=used_fallback,
         )
 
     def search_claims(

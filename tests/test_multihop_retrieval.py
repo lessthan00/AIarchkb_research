@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from ai_arch_kb.ledger import BudgetExceededError, BudgetLedger
 from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.retrieval.multihop import (
     BatchJudgeProtocol,
+    DeepSeekBatchJudge,
     MultiHopRetriever,
     validate_tier1_model,
 )
@@ -119,3 +123,97 @@ def test_multihop_retries_once_then_falls_back_to_hop1(temp_runtime: Path) -> No
     assert len(judge.calls) == 2  # initial attempt + 1 retry
     assert len(result.evidence) >= 1
     assert result.evidence[0].claim_id == "c1"
+
+
+class _FakeJudgeCompletions:
+    def __init__(self, content: str, fail: bool = False) -> None:
+        self.content = content
+        self.fail = fail
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if self.fail:
+            raise RuntimeError("Upstream judge timeout")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=self.content))],
+            usage=SimpleNamespace(prompt_tokens=600, completion_tokens=150),
+        )
+
+
+class _FakeJudgeClient:
+    def __init__(self, content: str, fail: bool = False) -> None:
+        self.completions = _FakeJudgeCompletions(content, fail=fail)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
+def test_deepseek_batch_judge_json_mode_fence_stripping_and_ledger(temp_runtime: Path) -> None:
+    ledger = BudgetLedger(
+        ledger_dir=temp_runtime / "ledger",
+        single_call_budget_usd=0.25,
+        daily_budget_usd=1.00,
+    )
+    fenced = (
+        "```json\n"
+        '{"relevant_ids": [{"claim_id": "c1", "reason": "Direct KV match"}], '
+        '"next_queries": ["Decoupled RoPE"]}\n'
+        "```"
+    )
+    fake_client = _FakeJudgeClient(fenced)
+    judge = DeepSeekBatchJudge(
+        api_key="test-key",
+        model="deepseek-chat",
+        ledger=ledger,
+        client=fake_client,
+    )
+    candidates = [
+        ClaimRecord(
+            claim_id="c1",
+            paper_id="2502.00001",
+            claim_type="mechanism",
+            mechanism="MLA compresses KV cache",
+            result="93.3% reduction",
+            source_anchor="sec-method",
+            scale_boundary="7B",
+        )
+    ]
+
+    judgment = judge.judge_batch("MLA KV cache", candidates)
+    assert len(judgment.relevant_ids) == 1
+    assert judgment.relevant_ids[0].claim_id == "c1"
+    assert judgment.next_queries == ["Decoupled RoPE"]
+
+    call_kwargs = fake_client.completions.calls[0]
+    assert call_kwargs["response_format"] == {"type": "json_object"}
+    assert call_kwargs["temperature"] == 0.0
+
+    snap = ledger.get_snapshot()
+    assert snap["total_calls"] == 1
+    assert snap["daily_reserved_usd"] == 0.0
+    assert snap["daily_spent_usd"] > 0.0
+
+    # Failure aborts reserved transaction cleanly
+    failing_judge = DeepSeekBatchJudge(
+        api_key="test-key",
+        model="deepseek-chat",
+        ledger=ledger,
+        client=_FakeJudgeClient("", fail=True),
+    )
+    with pytest.raises(RuntimeError, match="Upstream judge timeout"):
+        failing_judge.judge_batch("MLA KV cache", candidates)
+    assert ledger.get_snapshot()["daily_reserved_usd"] == 0.0
+
+    # Tight budget blocks before calling API
+    tight_ledger = BudgetLedger(
+        ledger_dir=temp_runtime / "tight_ledger",
+        single_call_budget_usd=0.001,
+        daily_budget_usd=0.001,
+    )
+    blocked_judge = DeepSeekBatchJudge(
+        api_key="test-key",
+        model="deepseek-chat",
+        ledger=tight_ledger,
+        client=_FakeJudgeClient("{}"),
+    )
+    with pytest.raises(BudgetExceededError):
+        blocked_judge.judge_batch("MLA KV cache", candidates)

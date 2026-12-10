@@ -9,7 +9,6 @@ from ai_arch_kb.config import SystemConfig
 from ai_arch_kb.desktop.controller import DesktopController
 from ai_arch_kb.ingest.arxiv_fetcher import filter_paper_github_urls
 from ai_arch_kb.ingest.extractor import ClaimExtractorProtocol
-from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.schemas import (
     Anchor,
     ChallengeReport,
@@ -78,11 +77,10 @@ def test_review_queue_reject_and_controller_approve_clean_claims(
     assert ctrl.get_status()["indexed_claims"] == 1
 
     # Reject c-noisy removes it from review queue
-    ctrl.reject_claim("c-noisy")
+    assert ctrl.reject_claim("c-noisy") is True
+    assert ctrl.reject_claim("nonexistent-id") is False
     remaining = ctrl.list_review_queue()
     assert [i.claim.claim_id for i in remaining] == ["c-clean"]
-    assert isinstance(ReviewQueue(cfg.review_queue_path), ReviewQueue)
-    assert isinstance(ClaimValidator(), ClaimValidator)
 
 
 class _BatchStubExtractor(ClaimExtractorProtocol):
