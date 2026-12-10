@@ -26,10 +26,15 @@ def build_papers_tab(ctx: UIContext) -> None:
 
     # --- Modal Dual-Source Paper Reader & Format Fix Dialog ---
     reader_dialog = ui.dialog().props("persistent")
-    with reader_dialog, ui.card().classes("w-[92vw] max-w-6xl max-h-[90vh] flex flex-col gap-2"):
-        with ui.row().classes("w-full items-center justify-between"):
-            reader_title = ui.label("双源本对照阅读器").classes("text-base font-bold")
-            with ui.row().classes("items-center gap-2"):
+    with (
+        reader_dialog,
+        ui.card()
+        .style("width: 90vw; max-width: 1200px; max-height: 90vh;")
+        .classes("column no-wrap gap-2 p-4"),
+    ):
+        with ui.row().classes("w-full items-center justify-between no-wrap"):
+            reader_title = ui.label("双源本对照阅读器").classes("text-base font-bold truncate")
+            with ui.row().classes("items-center gap-2 shrink-0"):
                 max_claims_in = ui.number(
                     "抽取上限",
                     value=8,
@@ -46,18 +51,17 @@ def build_papers_tab(ctx: UIContext) -> None:
                 ui.button("关闭", on_click=reader_dialog.close).props("dense flat color=grey")
 
         reader_status = ui.label("").classes("text-xs text-slate-300")
-        with ui.tabs().classes("w-full bg-slate-800 rounded") as reader_tabs:
-            rtab_view = ui.tab("渲染阅读与格式预警")
-            rtab_edit = ui.tab("在线编辑与格式修复")
 
-        with ui.tab_panels(reader_tabs, value=rtab_view).classes("w-full flex-1 overflow-y-auto"):
-            with ui.tab_panel(rtab_view).classes("p-1"):
-                reader_warnings_box = ui.column().classes("w-full gap-2 mb-3 kb-selectable")
-                reader_md_html = ui.html("", sanitize=False).classes(
-                    "w-full max-h-[56vh] overflow-y-auto bg-slate-900 p-4 rounded "
-                    "kb-selectable kb-math-view kb-math-target"
-                )
-            with ui.tab_panel(rtab_edit).classes("p-1"):
+        with ui.column().classes("w-full flex-1 overflow-y-auto gap-3 pr-1"):
+            reader_md_html = ui.html("", sanitize=False).classes(
+                "w-full max-h-[52vh] overflow-y-auto bg-slate-900 p-4 rounded "
+                "kb-selectable kb-math-view kb-math-target"
+            )
+            reader_warnings_box = ui.column().classes("w-full gap-2 kb-selectable")
+            with ui.expansion(
+                "在线修复 Markdown 格式（修改错误公式/补全正文后保存并重新校验）",
+                value=False,
+            ).classes("w-full bg-slate-900/70 rounded") as reader_fix_exp:
                 ui.label(
                     "格式规范：行内公式用成对 $...$，块级公式用 $$...$$，"
                     "普通美元金额写 USD 或 \\$。保存时自动临时解锁底盘并立即回锁。"
@@ -65,7 +69,7 @@ def build_papers_tab(ctx: UIContext) -> None:
                 reader_md_editor = (
                     ui.textarea(label="编辑当前论文 paper.md")
                     .classes("w-full font-mono text-xs mt-1")
-                    .props("rows=18")
+                    .props("rows=14")
                 )
                 with ui.row().classes("w-full items-center gap-3 mt-2"):
                     reader_note_in = ui.input(
@@ -210,7 +214,7 @@ def build_papers_tab(ctx: UIContext) -> None:
                 )
 
         if open_dialog:
-            reader_tabs.value = rtab_view
+            reader_fix_exp.value = False
             reader_dialog.open()
         ui.run_javascript("setTimeout(() => window.kbRenderMath(), 100);")
 
