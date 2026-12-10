@@ -29,6 +29,7 @@ from ai_arch_kb.schemas import (
 from ai_arch_kb.store.lancedb_store import (
     EmbeddingCache,
     KnowledgeStore,
+    OpenAIEmbeddingClient,
     StoreMetadataMismatchError,
 )
 
@@ -487,3 +488,138 @@ def test_cli_search_multihop_and_challenge_use_role_endpoints_and_reasoning_effo
     assert res_led.exit_code == 0, res_led.output
     assert '"rows"' in res_led.output
     assert '"total_cost_usd"' in res_led.output
+
+
+# ---------------------------------------------------------------------------
+# 2.5 Stage-2 Batch Embeddings (batch_size=32) & Explicit Model Switch
+# ---------------------------------------------------------------------------
+
+
+def test_openai_embedding_client_embed_batch_chunks_and_preserves_order(
+    temp_runtime: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from ai_arch_kb.ledger import BudgetLedger
+
+    batch_calls: list[list[str]] = []
+
+    class _FakeEmbeddingsAPI:
+        def create(self, *, model: str, input: Any) -> Any:
+            assert model == "qwen3-embedding-8b"
+            assert isinstance(input, list)
+            batch_calls.append(list(input))
+            # Return out-of-order indices to verify index sorting
+            data = [
+                SimpleNamespace(index=idx, embedding=[float(len(txt)), float(idx)])
+                for idx, txt in reversed(list(enumerate(input)))
+            ]
+            return SimpleNamespace(
+                data=data,
+                usage=SimpleNamespace(prompt_tokens=len(input) * 10),
+            )
+
+    fake_client = SimpleNamespace(embeddings=_FakeEmbeddingsAPI())
+    ledger = BudgetLedger(ledger_dir=temp_runtime / "ledger")
+    emb = OpenAIEmbeddingClient(
+        api_key="test-key",
+        model="qwen3-embedding-8b",
+        ledger=ledger,
+        client=fake_client,
+    )
+
+    assert emb.embed_batch([]) == []
+    texts = ["a", "bb", "ccc", "dddd", "eeeee"]
+    vecs = emb.embed_batch(texts, batch_size=2)
+
+    assert len(batch_calls) == 3  # 2 + 2 + 1
+    assert vecs == [[1.0, 0.0], [2.0, 1.0], [3.0, 0.0], [4.0, 1.0], [5.0, 0.0]]
+    snap = ledger.get_snapshot()
+    assert snap["total_calls"] == 3
+    assert snap["total_input_tokens"] == 50
+
+
+def test_search_hybrid_detailed_uses_embed_batch_and_caches_missing_claims(
+    temp_runtime: Path,
+) -> None:
+    chassis = temp_runtime / "readonly_chassis"
+    db_dir = chassis / "lancedb"
+    chassis.mkdir(parents=True, exist_ok=True)
+    cache_path = temp_runtime / "external_store" / "embedding_cache.json"
+
+    perm = PermissionController(chassis)
+    store = KnowledgeStore(
+        db_dir=db_dir,
+        permission_controller=perm,
+        embedding_model="qwen3-embedding-8b",
+        embedding_dimensions=4,
+    )
+    claims = [_make_claim("2502.00001", i) for i in range(1, 6)]
+    with perm.writable_scope("seed 5 claims"):
+        store.upsert_claims(claims)
+
+    single_calls = 0
+    batch_calls: list[int] = []
+
+    class _BatchEmbedder:
+        def __call__(self, text: str) -> list[float]:
+            nonlocal single_calls
+            single_calls += 1
+            return [0.5, 0.5, 0.5, 0.5]
+
+        def embed_batch(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
+            batch_calls.append(len(texts))
+            return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+    cache = EmbeddingCache(cache_path)
+    embedder = _BatchEmbedder()
+
+    # First run: 1 single call for query + 1 batch call for all 5 uncached claims
+    resp1 = store.search_hybrid_detailed(
+        query="MLA compression",
+        embed_fn=embedder,
+        cache=cache,
+        limit=5,
+    )
+    assert len(resp1.hits) == 5
+    assert single_calls == 1
+    assert batch_calls == [5]
+    assert resp1.cache_hits == 0
+    assert resp1.cache_misses == 5
+
+    # Second run: 0 batch calls, all 5 claims served from cache
+    resp2 = store.search_hybrid_detailed(
+        query="MLA compression",
+        embed_fn=embedder,
+        cache=cache,
+        limit=5,
+    )
+    assert single_calls == 2
+    assert batch_calls == [5]
+    assert resp2.cache_hits == 5
+    assert resp2.cache_misses == 0
+
+
+def test_controller_explicit_switch_embedding_model_persists_env_and_clears_cache(
+    temp_runtime: Path,
+    temp_external_store: Path,
+    tmp_path: Path,
+) -> None:
+    cfg = SystemConfig(runtime_root=temp_runtime, external_store_root=temp_external_store)
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+    with ctrl.permissions.writable_scope("lock initial"):
+        ctrl.store.lock_store_metadata()
+
+    cache = EmbeddingCache(cfg.embedding_cache_path)
+    cache.get_or_compute("2502.00001", "stale-chunk", lambda _t: [1.0, 0.0, 0.0])
+
+    env_file = tmp_path / ".env"
+    info = ctrl.switch_embedding_model("qwen3-embedding-8b", env_path=env_file)
+    assert info["new_model"] == "qwen3-embedding-8b"
+    assert info["new_dimensions"] == 4096
+    assert info["cleared_cache_entries"] == 1
+    assert ctrl.permissions.is_writable() is False
+    env_text = env_file.read_text(encoding="utf-8")
+    assert "EMBEDDING_MODEL=qwen3-embedding-8b" in env_text
+    assert "EMBEDDING_DIMENSIONS=4096" in env_text

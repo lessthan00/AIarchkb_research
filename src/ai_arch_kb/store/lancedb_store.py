@@ -91,6 +91,55 @@ class OpenAIEmbeddingClient:
                 )
             raise
 
+    def embed_batch(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
+        """Embed multiple texts in OpenAI batch requests (cuts high-latency endpoints ~20-30x)."""
+        if not texts:
+            return []
+        step = max(1, int(batch_size))
+        results: list[list[float]] = []
+        for start in range(0, len(texts), step):
+            chunk = texts[start : start + step]
+            tx_id: str | None = None
+            if self.ledger is not None:
+                tx_id = self.ledger.pre_deduct(
+                    model=self.model,
+                    stage="stage2_embedding",
+                    estimated_cost_usd=self.estimated_cost_usd * len(chunk),
+                )
+            try:
+                resp = self.client.embeddings.create(model=self.model, input=chunk)
+                ordered = sorted(
+                    list(resp.data),
+                    key=lambda item: int(getattr(item, "index", 0) or 0),
+                )
+                vecs = [[float(x) for x in item.embedding] for item in ordered]
+                if len(vecs) != len(chunk):
+                    raise RuntimeError(
+                        f"Embedding batch size mismatch: expected {len(chunk)}, got {len(vecs)}"
+                    )
+                if self.ledger is not None and tx_id is not None:
+                    usage: Any = getattr(resp, "usage", None)
+                    in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    cost = (in_tok * 0.02) / 1_000_000.0
+                    self.ledger.commit_usage(
+                        tx_id=tx_id,
+                        input_tokens=in_tok,
+                        output_tokens=0,
+                        actual_cost_usd=cost,
+                        model=self.model,
+                        stage="stage2_embedding",
+                    )
+                results.extend(vecs)
+            except Exception:
+                if self.ledger is not None and tx_id is not None:
+                    self.ledger.abort_transaction(
+                        tx_id=tx_id,
+                        model=self.model,
+                        stage="stage2_embedding",
+                    )
+                raise
+        return results
+
 
 class StoreMetadataMismatchError(RuntimeError):
     """Raised when opening a LanceDB store with mismatched embedding/chunking metadata."""
@@ -152,6 +201,47 @@ class EmbeddingCache:
         self._data[key] = vector
         self._save()
         return vector
+
+    def get_or_compute_batch(
+        self,
+        items: list[tuple[str, str]],
+        embed_batch_fn: Callable[[list[str]], list[list[float]]],
+        *,
+        expected_dim: int | None = None,
+    ) -> tuple[list[list[float]], int, int]:
+        """Batch-resolve cached vectors, computing all missing/stale entries in one batch call."""
+        if not items:
+            return [], 0, 0
+        keys = [self.make_key(pid, txt) for pid, txt in items]
+        missing_keys: list[str] = []
+        missing_texts: list[str] = []
+        seen_missing: set[str] = set()
+        hits = 0
+        misses = 0
+
+        for key, (_pid, txt) in zip(keys, items, strict=True):
+            cached = self._data.get(key)
+            stale = cached is not None and expected_dim is not None and len(cached) != expected_dim
+            if cached is not None and not stale:
+                hits += 1
+            else:
+                misses += 1
+                if key not in seen_missing:
+                    seen_missing.add(key)
+                    missing_keys.append(key)
+                    missing_texts.append(txt)
+
+        if missing_texts:
+            computed = embed_batch_fn(missing_texts)
+            if len(computed) != len(missing_keys):
+                raise RuntimeError(
+                    f"Batch embedder returned {len(computed)} vectors for {len(missing_keys)} texts"
+                )
+            for key, vec in zip(missing_keys, computed, strict=True):
+                self._data[key] = [float(x) for x in vec]
+            self._save()
+
+        return [self._data[k] for k in keys], hits, misses
 
 
 class KnowledgeStore:
@@ -479,27 +569,38 @@ class KnowledgeStore:
         scored_vec: list[tuple[float, ClaimRecord]] = []
         cache_hits = 0
         cache_misses = 0
-        for claim in all_claims:
-            chunk = self._build_search_text(claim)
-            had_key = cache.has_key(claim.paper_id, chunk)
-            c_vec = cache.get_or_compute(
-                paper_id=claim.paper_id,
-                chunk_text=chunk,
-                embed_fn=embed_fn,
+        batch_method = getattr(embed_fn, "embed_batch", None)
+        if callable(batch_method):
+            items = [(c.paper_id, self._build_search_text(c)) for c in all_claims]
+            vectors, cache_hits, cache_misses = cache.get_or_compute_batch(
+                items,
+                batch_method,
+                expected_dim=len(q_vec),
             )
-            if len(c_vec) != len(q_vec):
-                cache.invalidate(claim.paper_id, chunk)
+            for claim, c_vec in zip(all_claims, vectors, strict=True):
+                scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
+        else:
+            for claim in all_claims:
+                chunk = self._build_search_text(claim)
+                had_key = cache.has_key(claim.paper_id, chunk)
                 c_vec = cache.get_or_compute(
                     paper_id=claim.paper_id,
                     chunk_text=chunk,
                     embed_fn=embed_fn,
                 )
-                cache_misses += 1
-            elif had_key:
-                cache_hits += 1
-            else:
-                cache_misses += 1
-            scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
+                if len(c_vec) != len(q_vec):
+                    cache.invalidate(claim.paper_id, chunk)
+                    c_vec = cache.get_or_compute(
+                        paper_id=claim.paper_id,
+                        chunk_text=chunk,
+                        embed_fn=embed_fn,
+                    )
+                    cache_misses += 1
+                elif had_key:
+                    cache_hits += 1
+                else:
+                    cache_misses += 1
+                scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
         scored_vec.sort(key=lambda pair: pair[0], reverse=True)
         top_vec = scored_vec[: max(limit * 2, 20)]
 

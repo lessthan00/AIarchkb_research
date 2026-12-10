@@ -379,12 +379,33 @@ def build_settings_tab(ctx: UIContext) -> None:
             except Exception as exc:
                 ui.notify(f"保存配置失败: {exc}", type="negative")
 
+        def do_switch_embedding() -> None:
+            model = str(inputs["EMBEDDING_MODEL"].value or "").strip()
+            if not model:
+                ui.notify("请先填写阶段 2 向量嵌入模型名称 (EMBEDDING_MODEL)。", type="warning")
+                return
+            try:
+                info = controller.switch_embedding_model(model=model, persist_env=True)
+                ctx.emit("header", "overview")
+                ui.notify(
+                    f"已切换向量模型至 {info['new_model']}（{info['new_dimensions']} 维），"
+                    f"并清空 {info['cleared_cache_entries']} 条旧向量缓存（底盘已自动回锁）",
+                    type="positive",
+                )
+            except Exception as exc:
+                ui.notify(f"切换向量模型失败: {exc}", type="negative")
+
         with ui.row().classes("gap-2 mt-4"):
             ui.button("保存全部 API 配置到 .env", on_click=save_api_cfg).props("color=primary")
             test_all_btn = ui.button(
                 "一键测试全部配置连通性",
                 icon="network_check",
             ).props("color=teal")
+            ui.button(
+                "同步向量模型并清空旧缓存",
+                on_click=do_switch_embedding,
+                icon="sync",
+            ).props("outline color=amber")
             ui.button(
                 "全部同步为全局默认",
                 on_click=reset_overrides_to_default,
