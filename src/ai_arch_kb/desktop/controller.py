@@ -16,6 +16,7 @@ from ai_arch_kb.config import (
     SystemConfig,
     apply_cpu_thread_guardrails,
     read_api_settings,
+    resolve_llm_endpoint,
     save_api_settings,
 )
 from ai_arch_kb.health import (
@@ -54,6 +55,7 @@ from ai_arch_kb.ingest.paper_summary import (
     extract_first_paragraph,
     split_markdown_for_translation,
 )
+from ai_arch_kb.ingest.reviewer import ClaimAuditorProtocol, DeepSeekClaimAuditor
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
@@ -607,13 +609,15 @@ class DesktopController:
 
         active_translator = translator
         if active_translator is None:
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            ep = resolve_llm_endpoint("translate", self.config)
+            if not ep.api_key:
+                raise RuntimeError(
+                    "TRANSLATE_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+                )
             active_translator = DeepSeekIntroTranslator(
-                api_key=api_key,
-                base_url=self.config.models.tier1_base_url,
-                model=self.config.models.tier1_model,
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
                 ledger=self.ledger,
             )
 
@@ -665,13 +669,15 @@ class DesktopController:
 
         active_translator = translator
         if active_translator is None:
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            ep = resolve_llm_endpoint("translate", self.config)
+            if not ep.api_key:
+                raise RuntimeError(
+                    "TRANSLATE_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+                )
             active_translator = DeepSeekFullPaperTranslator(
-                api_key=api_key,
-                base_url=self.config.models.tier1_base_url,
-                model=self.config.models.tier1_model,
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
                 ledger=self.ledger,
             )
 
@@ -716,15 +722,15 @@ class DesktopController:
         tags: list[str] = []
 
         if use_ai:
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            if not api_key:
+            ep = resolve_llm_endpoint("discover", self.config)
+            if not ep.api_key:
                 raise RuntimeError(
-                    "DEEPSEEK_API_KEY is not set. Configure it in Tab 1 or turn off AI expansion."
+                    "DISCOVER_API_KEY / DEEPSEEK_API_KEY is not set. Configure it in Overview."
                 )
             planner = DeepSeekArxivQueryPlanner(
-                api_key=api_key,
-                base_url=self.config.models.tier1_base_url,
-                model=self.config.models.tier1_model,
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
                 ledger=self.ledger,
             )
             plan = planner.plan_queries(topic=topic.strip())
@@ -1095,13 +1101,15 @@ class DesktopController:
 
         active_extractor = extractor
         if active_extractor is None:
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            ep = resolve_llm_endpoint("extract", self.config)
+            if not ep.api_key:
+                raise RuntimeError(
+                    "EXTRACT_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+                )
             active_extractor = DeepSeekClaimExtractor(
-                api_key=api_key,
-                base_url=self.config.models.tier1_base_url,
-                model=self.config.models.tier1_model,
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
                 ledger=self.ledger,
             )
 
@@ -1152,6 +1160,84 @@ class DesktopController:
             ):
                 self.store.upsert_claims(targets)
         return approved_ids
+
+    def ai_audit_review_queue(
+        self,
+        paper_id: str | None = None,
+        only_conflicts: bool = True,
+        auto_apply: bool = False,
+        auditor: ClaimAuditorProtocol | None = None,
+    ) -> dict[str, Any]:
+        """Run independent AI cross-audit on pending review queue items."""
+        active_auditor = auditor
+        if active_auditor is None:
+            ep = resolve_llm_endpoint("review", self.config)
+            if not ep.api_key:
+                raise RuntimeError(
+                    "REVIEW_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+                )
+            active_auditor = DeepSeekClaimAuditor(
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
+                ledger=self.ledger,
+            )
+
+        pid_filter = paper_id.strip() if paper_id and paper_id.strip() else None
+        candidates: list[ReviewItem] = []
+        for item in self.review_queue.list_all():
+            if item.approved:
+                continue
+            if pid_filter and item.claim.paper_id != pid_filter:
+                continue
+            has_conflict = bool(
+                item.validation.numeric_mismatches or item.validation.formula_mismatches
+            )
+            if only_conflicts and not has_conflict:
+                continue
+            candidates.append(item)
+
+        audited = 0
+        approved_ids: list[str] = []
+        rejected_ids: list[str] = []
+        needs_human_ids: list[str] = []
+        failed: dict[str, str] = {}
+        to_upsert: list[ClaimRecord] = []
+
+        for item in candidates:
+            cid = item.claim.claim_id
+            try:
+                decision = active_auditor.audit(item)
+                audited += 1
+                self.review_queue.annotate_ai_audit(cid, decision.verdict, decision.reason)
+                if auto_apply and decision.verdict == "approve":
+                    updated = self.review_queue.approve(
+                        cid, reviewer_note=f"AI 二审过审: {decision.reason}"
+                    )
+                    to_upsert.append(updated.claim)
+                    approved_ids.append(cid)
+                elif auto_apply and decision.verdict == "reject":
+                    self.review_queue.reject(cid)
+                    rejected_ids.append(cid)
+                elif decision.verdict == "needs_human":
+                    needs_human_ids.append(cid)
+            except Exception as exc:
+                failed[cid] = str(exc)
+
+        if to_upsert:
+            with self.permissions.writable_scope(
+                f"ai audit approve {len(to_upsert)} claims",
+                target_paths=[self.config.lancedb_dir],
+            ):
+                self.store.upsert_claims(to_upsert)
+
+        return {
+            "audited": audited,
+            "approved": approved_ids,
+            "rejected": rejected_ids,
+            "needs_human": needs_human_ids,
+            "failed": failed,
+        }
 
     def batch_extract_claims(
         self,
@@ -1231,13 +1317,15 @@ class DesktopController:
         selected_mode = mode.strip().lower()
 
         if selected_mode == "multihop":
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            ep = resolve_llm_endpoint("multihop", self.config)
+            if not ep.api_key:
+                raise RuntimeError(
+                    "MULTIHOP_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+                )
             judge = DeepSeekBatchJudge(
-                api_key=api_key,
-                base_url=self.config.models.tier1_base_url,
-                model=self.config.models.tier1_model,
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
                 ledger=self.ledger,
             )
             hops = max_hops if max_hops is not None else self.config.max_retrieval_hops
@@ -1399,18 +1487,15 @@ class DesktopController:
 
         active_challenger = challenger
         if active_challenger is None:
-            api_key = (
-                os.environ.get("TIER3_API_KEY", "").strip()
-                or os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            )
-            if not api_key:
+            ep = resolve_llm_endpoint("tier3", self.config)
+            if not ep.api_key:
                 raise RuntimeError(
                     "TIER3_API_KEY or DEEPSEEK_API_KEY is not set in .env or environment variables."
                 )
             tier3_client = DeepSeekChallengerClient(
-                api_key=api_key,
-                base_url=self.config.models.tier3_base_url,
-                model=self.config.models.tier3_model,
+                api_key=ep.api_key,
+                base_url=ep.base_url,
+                model=ep.model,
                 ledger=self.ledger,
             )
             active_challenger = DirectionChallenger(llm_callable=tier3_client)

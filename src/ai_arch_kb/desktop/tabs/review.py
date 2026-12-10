@@ -1,33 +1,38 @@
-"""Tab 3: Human review queue for extracted ClaimRecords with batch approval and rejection."""
+"""Tab 3: Human + AI cross-audit review queue for extracted ClaimRecords before LanceDB commit."""
 
 from __future__ import annotations
 
-from nicegui import ui
+from nicegui import run, ui
 
-from ai_arch_kb.desktop.ui_shared import UIContext
+from ai_arch_kb.desktop.ui_shared import (
+    UIContext,
+    render_markdown_with_math_html,
+    run_with_button_loading,
+)
 
 
 def build_review_tab(ctx: UIContext) -> None:
     controller = ctx.controller
 
     ui.label(
-        "结论入库审核闸门：一档 AI 从论文抽取的结构化结论（ClaimRecord）会先进入此队列，"
-        "人工确认或批量过审无冲突项后才会写入 LanceDB 供「检索与反方质询」使用。"
+        "结论入库审核闸门：一档 AI 抽取的结构化结论（ClaimRecord）会先进入此队列；"
+        "推荐流程：①「批量过审无冲突项」→ ②「AI 交叉二审」自动复核剩余冲突项 → ③ 仅人工处理存疑项。"
     ).classes("text-xs text-slate-400 mb-1")
 
     with ui.row().classes("w-full items-center gap-3"):
         rev_pid_filter = (
-            ui.input("按 paper_id 筛选（可选）").classes("w-56").props("debounce=250 clearable")
+            ui.input("按 paper_id 筛选（可选）").classes("w-48").props("debounce=250 clearable")
         )
         rev_status_filter = ui.select(
             options={
-                "pending": "仅看：待人工确认",
+                "pending": "仅看：待审核结论",
+                "conflict": "仅看：有数值/公式冲突项",
                 "all": "全部结论",
                 "approved": "仅看：已过审入库",
             },
             value="pending",
             label="审阅状态",
-        ).classes("w-44")
+        ).classes("w-48")
 
         def do_approve_clean() -> None:
             ids = controller.approve_clean_claims(paper_id=str(rev_pid_filter.value or ""))
@@ -37,18 +42,69 @@ def build_review_tab(ctx: UIContext) -> None:
                 type="positive" if ids else "info",
             )
 
-        ui.button("批量过审无冲突项", on_click=do_approve_clean).props("color=positive")
-        ui.button("刷新审阅队列", on_click=lambda: render_review_queue()).props("flat")
+        ui.button("批量过审无冲突项", on_click=do_approve_clean).props("dense color=positive")
+        only_conflict_sw = ui.switch("仅 AI 审冲突项", value=True)
+        auto_apply_sw = ui.switch("AI 自动执行过审/驳回", value=False)
+        ai_audit_btn = ui.button("AI 交叉二审").props("dense color=indigo")
+        ui.button("刷新", on_click=lambda: render_review_queue()).props("dense flat")
 
-    review_container = ui.column().classes("w-full gap-3 mt-3")
+    review_stats_label = ui.label("").classes("text-xs text-sky-300 mt-1")
+    review_container = ui.column().classes("w-full gap-3 mt-2")
+
+    async def do_ai_audit() -> None:
+        async def _task() -> None:
+            review_stats_label.text = (
+                "正在调用「AI 结论二审」配置的模型对照原文摘录交叉核验待审结论..."
+            )
+            try:
+                res = await run.io_bound(
+                    controller.ai_audit_review_queue,
+                    str(rev_pid_filter.value or "") or None,
+                    bool(only_conflict_sw.value),
+                    bool(auto_apply_sw.value),
+                )
+                msg = (
+                    f"AI 二审完成：共审 {res['audited']} 条 | "
+                    f"自动过审 {len(res['approved'])} 条 | "
+                    f"自动驳回 {len(res['rejected'])} 条 | "
+                    f"存疑待人工 {len(res['needs_human'])} 条 | "
+                    f"失败 {len(res['failed'])} 条"
+                )
+                ctx.emit("review", "header", "overview")
+                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+            except Exception as exc:
+                ui.notify(f"AI 二审失败: {exc}", type="negative")
+
+        await run_with_button_loading(ai_audit_btn, _task)
+
+    ai_audit_btn.on_click(do_ai_audit)
 
     def render_review_queue() -> None:
         review_container.clear()
+        all_items = controller.list_review_queue()
+        pending_all = [i for i in all_items if not i.approved]
+        conflict_cnt = sum(
+            1
+            for i in pending_all
+            if i.validation.numeric_mismatches or i.validation.formula_mismatches
+        )
+        clean_cnt = len(pending_all) - conflict_cnt
+        approved_cnt = len(all_items) - len(pending_all)
+        review_stats_label.text = (
+            f"队列统计：待审 {len(pending_all)} 条（无冲突 {clean_cnt} · 有冲突 {conflict_cnt}） | "
+            f"已过审入库 {approved_cnt} 条"
+        )
+
         pid_kw = str(rev_pid_filter.value or "").strip().lower()
         st_mode = str(rev_status_filter.value or "pending")
         items = []
-        for item in controller.list_review_queue():
+        for item in all_items:
+            has_conflict = bool(
+                item.validation.numeric_mismatches or item.validation.formula_mismatches
+            )
             if st_mode == "pending" and item.approved:
+                continue
+            if st_mode == "conflict" and (item.approved or not has_conflict):
                 continue
             if st_mode == "approved" and not item.approved:
                 continue
@@ -71,27 +127,63 @@ def build_review_tab(ctx: UIContext) -> None:
                         on_click=lambda: ctx.navigate("papers"),
                     ).props("dense color=primary").classes("mt-2")
                 return
+
             for item in items:
                 c = item.claim
                 v = item.validation
-                with ui.card().classes("w-full"):
+                with ui.card().classes("w-full bg-slate-900/70"):
                     with ui.row().classes("items-center justify-between w-full"):
                         title = f"[{c.claim_id}] {c.paper_id} #{c.source_anchor} ({c.claim_type})"
-                        ui.label(title).classes("font-semibold")
-                        if item.approved:
-                            ui.badge("已过审入库", color="positive")
-                        else:
-                            ui.badge("待人工确认", color="warning")
-                    ui.label(f"机理: {c.mechanism}").classes("text-sm")
-                    ui.label(f"结论: {c.result}").classes("text-sm")
+                        ui.label(title).classes("font-semibold text-sm")
+                        with ui.row().classes("items-center gap-1"):
+                            if item.ai_verdict:
+                                verdict_map = {
+                                    "approve": ("AI 建议过审", "positive"),
+                                    "reject": ("AI 建议驳回", "negative"),
+                                    "needs_human": ("AI 建议人工复核", "amber"),
+                                }
+                                v_lbl, v_col = verdict_map.get(
+                                    item.ai_verdict, (item.ai_verdict, "grey")
+                                )
+                                ui.badge(v_lbl, color=v_col).props("outline")
+                            if item.approved:
+                                ui.badge("已过审入库", color="positive")
+                            else:
+                                ui.badge("待人工确认", color="warning")
+
+                    ui.html(
+                        render_markdown_with_math_html(
+                            f"**机理：** {c.mechanism}  \n**结论：** {c.result}"
+                        ),
+                        sanitize=False,
+                    ).classes("text-sm kb-math-target kb-selectable")
                     ui.label(f"规模边界: {c.scale_boundary}").classes("text-xs text-amber-300")
+
                     if v.numeric_mismatches or v.formula_mismatches:
                         ui.label(
-                            f"对照高亮提醒 — 数值差异: {v.numeric_mismatches} | "
-                            f"公式差异: {v.formula_mismatches}"
+                            f"规则比对差异 — 数值: {v.numeric_mismatches} | "
+                            f"公式: {v.formula_mismatches}"
                         ).classes("text-xs text-red-400")
+
+                    if item.ai_reason:
+                        ui.label(f"AI 二审意见：{item.ai_reason}").classes(
+                            "text-xs text-indigo-300"
+                        )
+
+                    if v.source_excerpt:
+                        with ui.column().classes(
+                            "w-full bg-slate-950/70 border border-slate-800 rounded p-2 mt-1"
+                        ):
+                            ui.label(f"原文锚点摘录 (#{c.source_anchor})：").classes(
+                                "text-xs font-semibold text-slate-400"
+                            )
+                            ui.html(
+                                render_markdown_with_math_html(v.source_excerpt),
+                                sanitize=False,
+                            ).classes("text-xs text-slate-300 kb-math-target kb-selectable")
+
                     if not item.approved:
-                        with ui.row().classes("gap-2 mt-1"):
+                        with ui.row().classes("gap-2 mt-2"):
 
                             def _approve(cid: str = c.claim_id) -> None:
                                 controller.approve_claim(cid, reviewer_note="Desktop UI")

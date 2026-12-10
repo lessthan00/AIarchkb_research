@@ -62,12 +62,20 @@ class ValidationOutcome(BaseModel):
     formula_mismatches: list[str] = Field(default_factory=list)
 
 
+class ClaimAuditDecision(BaseModel):
+    verdict: Literal["approve", "reject", "needs_human"]
+    reason: str
+    suggested_scale_boundary: str = ""
+
+
 class ReviewItem(BaseModel):
     claim: ClaimRecord
     validation: ValidationOutcome
     approved: bool = False
     reviewer_note: str = ""
     reviewed_at: str = ""
+    ai_verdict: Literal["", "approve", "reject", "needs_human"] = ""
+    ai_reason: str = ""
 
 
 class ClaimExtractionBatch(BaseModel):

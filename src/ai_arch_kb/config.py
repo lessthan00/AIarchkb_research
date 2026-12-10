@@ -12,13 +12,46 @@ API_SETTING_KEYS: tuple[str, ...] = (
     "DEEPSEEK_API_KEY",
     "DEEPSEEK_BASE_URL",
     "TIER1_MODEL",
+    "EXTRACT_API_KEY",
+    "EXTRACT_BASE_URL",
+    "EXTRACT_MODEL",
+    "TRANSLATE_API_KEY",
+    "TRANSLATE_BASE_URL",
+    "TRANSLATE_MODEL",
+    "REVIEW_API_KEY",
+    "REVIEW_BASE_URL",
+    "REVIEW_MODEL",
+    "DISCOVER_API_KEY",
+    "DISCOVER_BASE_URL",
+    "DISCOVER_MODEL",
+    "MULTIHOP_API_KEY",
+    "MULTIHOP_BASE_URL",
+    "MULTIHOP_MODEL",
     "TIER3_API_KEY",
     "TIER3_BASE_URL",
     "TIER3_MODEL",
     "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "EMBEDDING_MODEL",
     "SINGLE_CALL_BUDGET_USD",
     "DAILY_BUDGET_USD",
 )
+
+LLM_ROLE_PREFIXES: dict[str, str] = {
+    "extract": "EXTRACT",
+    "translate": "TRANSLATE",
+    "review": "REVIEW",
+    "discover": "DISCOVER",
+    "multihop": "MULTIHOP",
+    "tier3": "TIER3",
+}
+
+
+@dataclass(frozen=True)
+class ResolvedEndpoint:
+    api_key: str
+    base_url: str
+    model: str
 
 
 def default_env_path() -> Path:
@@ -45,10 +78,27 @@ def read_api_settings(env_path: Path | None = None) -> dict[str, str]:
         "DEEPSEEK_API_KEY": "",
         "DEEPSEEK_BASE_URL": "https://api.deepseek.com/v1",
         "TIER1_MODEL": "deepseek-chat",
+        "EXTRACT_API_KEY": "",
+        "EXTRACT_BASE_URL": "",
+        "EXTRACT_MODEL": "",
+        "TRANSLATE_API_KEY": "",
+        "TRANSLATE_BASE_URL": "",
+        "TRANSLATE_MODEL": "",
+        "REVIEW_API_KEY": "",
+        "REVIEW_BASE_URL": "",
+        "REVIEW_MODEL": "",
+        "DISCOVER_API_KEY": "",
+        "DISCOVER_BASE_URL": "",
+        "DISCOVER_MODEL": "",
+        "MULTIHOP_API_KEY": "",
+        "MULTIHOP_BASE_URL": "",
+        "MULTIHOP_MODEL": "",
         "TIER3_API_KEY": "",
         "TIER3_BASE_URL": "https://api.deepseek.com/v1",
         "TIER3_MODEL": "deepseek-reasoner",
         "OPENAI_API_KEY": "",
+        "OPENAI_BASE_URL": "",
+        "EMBEDDING_MODEL": "text-embedding-3-small",
         "SINGLE_CALL_BUDGET_USD": "0.25",
         "DAILY_BUDGET_USD": "2.00",
     }
@@ -170,6 +220,29 @@ class SystemConfig:
                 embedding_dimensions=int(os.environ.get("EMBEDDING_DIMENSIONS", "1536")),
             ),
         )
+
+
+def resolve_llm_endpoint(role: str, config: SystemConfig | None = None) -> ResolvedEndpoint:
+    """Resolve (api_key, base_url, model) for a specific AI task role with global fallback."""
+    key_role = role.strip().lower()
+    if key_role not in LLM_ROLE_PREFIXES:
+        raise ValueError(f"Unknown LLM role: {role}")
+
+    cfg = config or SystemConfig.from_env()
+    prefix = LLM_ROLE_PREFIXES[key_role]
+
+    default_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if key_role == "tier3":
+        default_url = cfg.models.tier3_base_url
+        default_model = cfg.models.tier3_model
+    else:
+        default_url = cfg.models.tier1_base_url
+        default_model = cfg.models.tier1_model
+
+    api_key = os.environ.get(f"{prefix}_API_KEY", "").strip() or default_key
+    base_url = os.environ.get(f"{prefix}_BASE_URL", "").strip() or default_url
+    model = os.environ.get(f"{prefix}_MODEL", "").strip() or default_model
+    return ResolvedEndpoint(api_key=api_key, base_url=base_url, model=model)
 
 
 def apply_cpu_thread_guardrails(max_threads: int = 4) -> None:

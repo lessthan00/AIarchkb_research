@@ -195,85 +195,100 @@ def build_overview_tab(ctx: UIContext) -> None:
                         "建议优先抽取的高优先级待处理论文：" + ", ".join(rep.next_action_papers)
                     ).classes("text-xs text-sky-300")
 
-    # --- Collapsible API Key & Model Config ---
+    # --- Collapsible Per-Task API Key & Model Config ---
     with ui.expansion(
-        "API Key 与模型配置（写入本地 .env，立即生效）",
+        "全链路 AI API 与模型配置（支持按任务分别指定，留空自动复用全局默认）",
         value=not controller.get_status()["deepseek_configured"],
     ).classes("w-full bg-slate-900/70 rounded mt-4"):
         ui.label(
-            "配置保存在项目根目录 .env（已被 .gitignore 忽略，不会提交到 Git）。"
-            "三档 Key 留空时默认复用 DeepSeek Key。"
+            "配置保存在项目根目录 .env（已被 .gitignore 忽略）。"
+            "下方每个 AI 功能均可单独指定 Key / Base URL / 模型（支持任意 OpenAI 兼容接口）；"
+            "留空则自动沿用「全局默认」配置。"
         ).classes("text-xs text-slate-400")
         api_cfg = controller.get_api_settings()
-        with ui.row().classes("w-full gap-3 mt-1"):
-            ds_key_in = ui.input(
-                "DEEPSEEK_API_KEY（一档/二档，三档默认回退）",
+        inputs: dict[str, Any] = {}
+
+        ui.label("全局默认配置（所有留空的独立任务均回退至此）").classes(
+            "text-xs font-semibold text-sky-300 mt-2"
+        )
+        with ui.row().classes("w-full gap-3"):
+            inputs["DEEPSEEK_API_KEY"] = ui.input(
+                "全局默认 API Key (DEEPSEEK_API_KEY)",
                 value=api_cfg["DEEPSEEK_API_KEY"],
                 password=True,
                 password_toggle_button=True,
             ).classes("flex-1")
-            ds_url_in = ui.input(
-                "DEEPSEEK_BASE_URL",
+            inputs["DEEPSEEK_BASE_URL"] = ui.input(
+                "全局默认 Base URL",
                 value=api_cfg["DEEPSEEK_BASE_URL"],
             ).classes("w-72")
-            t1_model_in = ui.input(
-                "一档模型 (TIER1_MODEL)",
+            inputs["TIER1_MODEL"] = ui.input(
+                "全局默认模型 (TIER1_MODEL)",
                 value=api_cfg["TIER1_MODEL"],
-            ).classes("w-44")
+            ).classes("w-48")
         with ui.row().classes("w-full gap-3"):
-            t3_key_in = ui.input(
-                "TIER3_API_KEY（可选独立三档 Key）",
-                value=api_cfg["TIER3_API_KEY"],
-                password=True,
-                password_toggle_button=True,
-            ).classes("flex-1")
-            t3_url_in = ui.input(
-                "TIER3_BASE_URL",
-                value=api_cfg["TIER3_BASE_URL"],
-            ).classes("w-72")
-            t3_model_in = ui.input(
-                "三档模型 (TIER3_MODEL)",
-                value=api_cfg["TIER3_MODEL"],
-            ).classes("w-44")
-        with ui.row().classes("w-full gap-3 items-center"):
-            oai_key_in = ui.input(
-                "OPENAI_API_KEY（可选，阶段 2 Embedding）",
-                value=api_cfg["OPENAI_API_KEY"],
-                password=True,
-                password_toggle_button=True,
-            ).classes("flex-1")
-            single_budget_in = ui.input(
-                "单次预算上限 (USD)",
+            inputs["SINGLE_CALL_BUDGET_USD"] = ui.input(
+                "单次调用预算上限 (USD)",
                 value=api_cfg["SINGLE_CALL_BUDGET_USD"],
-            ).classes("w-40")
-            daily_budget_in = ui.input(
-                "单日预算上限 (USD)",
+            ).classes("w-44")
+            inputs["DAILY_BUDGET_USD"] = ui.input(
+                "单日总预算上限 (USD)",
                 value=api_cfg["DAILY_BUDGET_USD"],
-            ).classes("w-40")
+            ).classes("w-44")
+
+        ui.separator().classes("my-2")
+        ui.label("按任务独立配置（留空 = 复用全局默认，支持不同任务配置不同模型/服务商）").classes(
+            "text-xs font-semibold text-emerald-300"
+        )
+        role_rows: tuple[tuple[str, str, str, str], ...] = (
+            ("结论抽取", "EXTRACT_API_KEY", "EXTRACT_BASE_URL", "EXTRACT_MODEL"),
+            ("全文翻译", "TRANSLATE_API_KEY", "TRANSLATE_BASE_URL", "TRANSLATE_MODEL"),
+            ("AI 结论二审", "REVIEW_API_KEY", "REVIEW_BASE_URL", "REVIEW_MODEL"),
+            ("arXiv 发现扩展", "DISCOVER_API_KEY", "DISCOVER_BASE_URL", "DISCOVER_MODEL"),
+            ("SAG2 多跳检索", "MULTIHOP_API_KEY", "MULTIHOP_BASE_URL", "MULTIHOP_MODEL"),
+            ("三档反方质询", "TIER3_API_KEY", "TIER3_BASE_URL", "TIER3_MODEL"),
+            ("阶段 2 向量嵌入", "OPENAI_API_KEY", "OPENAI_BASE_URL", "EMBEDDING_MODEL"),
+        )
+        for label, k_key, k_url, k_model in role_rows:
+            with ui.row().classes("w-full items-center gap-3"):
+                ui.label(label).classes("w-28 text-xs font-semibold text-slate-200")
+                inputs[k_key] = ui.input(
+                    f"{k_key}（留空复用默认）",
+                    value=api_cfg[k_key],
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("flex-1")
+                inputs[k_url] = ui.input(
+                    f"{k_url}",
+                    value=api_cfg[k_url],
+                ).classes("w-64")
+                inputs[k_model] = ui.input(
+                    f"{k_model}",
+                    value=api_cfg[k_model],
+                ).classes("w-48")
+
+        def reset_overrides_to_default() -> None:
+            for _lbl, k_key, k_url, k_model in role_rows[:5]:
+                inputs[k_key].value = ""
+                inputs[k_url].value = ""
+                inputs[k_model].value = ""
+            ui.notify("已清空前 5 项独立覆盖（保存后统一复用全局默认）", type="info")
 
         def save_api_cfg() -> None:
             try:
-                saved = controller.update_api_settings(
-                    {
-                        "DEEPSEEK_API_KEY": ds_key_in.value or "",
-                        "DEEPSEEK_BASE_URL": ds_url_in.value or "",
-                        "TIER1_MODEL": t1_model_in.value or "deepseek-chat",
-                        "TIER3_API_KEY": t3_key_in.value or "",
-                        "TIER3_BASE_URL": t3_url_in.value or "",
-                        "TIER3_MODEL": t3_model_in.value or "deepseek-reasoner",
-                        "OPENAI_API_KEY": oai_key_in.value or "",
-                        "SINGLE_CALL_BUDGET_USD": single_budget_in.value or "0.25",
-                        "DAILY_BUDGET_USD": daily_budget_in.value or "2.00",
-                    }
-                )
+                payload = {k: str(ctrl_in.value or "").strip() for k, ctrl_in in inputs.items()}
+                saved = controller.update_api_settings(payload)
                 ctx.emit("header", "overview")
-                ui.notify(f"API 配置已写入 {saved} 并立即生效", type="positive")
+                ui.notify(f"全部 API 配置已写入 {saved} 并立即生效", type="positive")
             except Exception as exc:
                 ui.notify(f"保存配置失败: {exc}", type="negative")
 
-        ui.button("保存 API 配置到 .env", on_click=save_api_cfg).props("color=primary").classes(
-            "mt-2"
-        )
+        with ui.row().classes("gap-2 mt-3"):
+            ui.button("保存全部 API 配置到 .env", on_click=save_api_cfg).props("color=primary")
+            ui.button(
+                "清空独立覆盖（统一复用全局默认）",
+                on_click=reset_overrides_to_default,
+            ).props("flat")
 
     def refresh_all() -> None:
         refresh_kpis()

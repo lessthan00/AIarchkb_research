@@ -100,6 +100,16 @@ class ReviewQueue:
         self._save(kept)
         return True
 
+    def annotate_ai_audit(self, claim_id: str, verdict: str, reason: str) -> ReviewItem:
+        items = self._load()
+        for item in items:
+            if item.claim.claim_id == claim_id:
+                item.ai_verdict = verdict  # type: ignore[assignment]
+                item.ai_reason = reason.strip()
+                self._save(items)
+                return item
+        raise KeyError(f"Claim not found in review queue: {claim_id}")
+
     def list_all(self) -> list[ReviewItem]:
         return self._load()
 
