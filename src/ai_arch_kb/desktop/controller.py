@@ -123,7 +123,7 @@ class DesktopController:
             self.config.external_store_root,
         ):
             folder.mkdir(parents=True, exist_ok=True)
-        self.permissions.lock("desktop init default read-only lock")
+        self.permissions.ensure_locked("desktop init default read-only lock")
         self.ledger.get_snapshot()
 
     def get_status(self) -> dict[str, Any]:
@@ -231,10 +231,13 @@ class DesktopController:
         self._save_paper_reviews(reviews)
         return entry
 
-    def get_paper_warning_details(self, paper_id: str) -> list[dict[str, Any]]:
-        bundle = self.read_paper_bundle(paper_id)
-        anchors_by_id = {str(a["anchor_id"]): a for a in bundle["anchors"]}
-        markdown = str(bundle["markdown"])
+    @staticmethod
+    def _build_warning_details(
+        warnings: list[dict[str, Any]],
+        anchors: list[dict[str, Any]],
+        markdown: str,
+    ) -> list[dict[str, Any]]:
+        anchors_by_id = {str(a["anchor_id"]): a for a in anchors}
         md_lines = markdown.splitlines()
 
         code_labels = {
@@ -259,7 +262,7 @@ class DesktopController:
         }
 
         details: list[dict[str, Any]] = []
-        for w in bundle["warnings"]:
+        for w in warnings:
             code = str(w.get("code", ""))
             aid = str(w.get("anchor_id", ""))
             anchor = anchors_by_id.get(aid)
@@ -286,6 +289,22 @@ class DesktopController:
                 }
             )
         return details
+
+    def get_paper_warning_details(self, paper_id: str) -> list[dict[str, Any]]:
+        bundle_dir = self.config.sources_dir / paper_id
+        if not bundle_dir.exists():
+            raise FileNotFoundError(f"Source bundle not found: {paper_id}")
+        warnings_path = bundle_dir / "warnings.json"
+        warnings: list[dict[str, Any]] = (
+            json.loads(warnings_path.read_text(encoding="utf-8")) if warnings_path.exists() else []
+        )
+        if not warnings:
+            return []
+        anchors: list[dict[str, Any]] = json.loads(
+            (bundle_dir / "anchors.json").read_text(encoding="utf-8")
+        )
+        markdown = (bundle_dir / "paper.md").read_text(encoding="utf-8")
+        return self._build_warning_details(warnings, anchors, markdown)
 
     def save_edited_paper_markdown(
         self,
@@ -370,15 +389,31 @@ class DesktopController:
                 failed[pid] = str(exc)
         return succeeded, failed
 
-    def get_paper_card(self, paper_id: str) -> dict[str, Any]:
-        bundle = self.read_paper_bundle(paper_id)
-        meta: dict[str, Any] = bundle["meta"]
-        warnings: list[dict[str, Any]] = bundle["warnings"]
-        anchors: list[dict[str, Any]] = bundle["anchors"]
+    def get_paper_card(
+        self,
+        paper_id: str,
+        *,
+        snap_map: dict[str, str] | None = None,
+        reviews_map: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        bundle_dir = self.config.sources_dir / paper_id
+        if not bundle_dir.exists():
+            raise FileNotFoundError(f"Source bundle not found: {paper_id}")
+        meta: dict[str, Any] = json.loads((bundle_dir / "meta.json").read_text(encoding="utf-8"))
+        anchors: list[dict[str, Any]] = json.loads(
+            (bundle_dir / "anchors.json").read_text(encoding="utf-8")
+        )
+        warnings_path = bundle_dir / "warnings.json"
+        warnings: list[dict[str, Any]] = (
+            json.loads(warnings_path.read_text(encoding="utf-8")) if warnings_path.exists() else []
+        )
+        markdown = (bundle_dir / "paper.md").read_text(encoding="utf-8")
+
         abs_url = str(meta.get("abs_url") or f"https://arxiv.org/abs/{paper_id}")
         html_url = str(meta.get("html_url") or f"https://arxiv.org/html/{paper_id}")
         ar5iv_url = f"https://ar5iv.labs.arxiv.org/html/{paper_id}"
-        review_info = self._load_paper_reviews().get(paper_id, {})
+        active_reviews = reviews_map if reviews_map is not None else self._load_paper_reviews()
+        review_info = active_reviews.get(paper_id, {})
         format_reviewed = bool(review_info.get("reviewed", False))
         raw_needs_review = len(warnings) > 0 or len(anchors) == 0
         needs_review = raw_needs_review and not format_reviewed
@@ -388,18 +423,25 @@ class DesktopController:
             format_status = "需要人工审查"
         else:
             format_status = "格式没问题"
-        first_para = extract_first_paragraph(str(bundle["markdown"]))
+        first_para = extract_first_paragraph(markdown)
         zh_intro = self.summary_cache.get(paper_id)
-        warning_details = self.get_paper_warning_details(paper_id) if warnings else []
+        warning_details = (
+            self._build_warning_details(warnings, anchors, markdown) if warnings else []
+        )
         clean_gh_urls = filter_paper_github_urls(list(meta.get("github_urls") or []))
-        snap_map = {
-            str(s["repo_name"]).lower(): str(s["local_path"]) for s in self.list_github_snapshots()
-        }
+        active_snap_map = (
+            snap_map
+            if snap_map is not None
+            else {
+                str(s["repo_name"]).lower(): str(s["local_path"])
+                for s in self.list_github_snapshots()
+            }
+        )
         pulled_paths: dict[str, str] = {}
         for u in clean_gh_urls:
             rname = re.split(r"[/\\]", u.rstrip("/\\"))[-1].removesuffix(".git").lower()
-            if rname in snap_map:
-                pulled_paths[u] = snap_map[rname]
+            if rname in active_snap_map:
+                pulled_paths[u] = active_snap_map[rname]
         return {
             "paper_id": paper_id,
             "title": str(meta.get("title") or paper_id),
@@ -436,10 +478,14 @@ class DesktopController:
         rev_mode = review_filter.strip().lower()
         intro_mode = intro_filter.strip().lower()
         snap_mode = snapshot_filter.strip().lower()
+        snap_map = {
+            str(s["repo_name"]).lower(): str(s["local_path"]) for s in self.list_github_snapshots()
+        }
+        reviews_map = self._load_paper_reviews()
         cards: list[dict[str, Any]] = []
         for pid in self.list_papers():
             try:
-                card = self.get_paper_card(pid)
+                card = self.get_paper_card(pid, snap_map=snap_map, reviews_map=reviews_map)
             except FileNotFoundError:
                 continue
             if rev_mode == "ok" and card["needs_review"]:
@@ -480,6 +526,40 @@ class DesktopController:
         else:
             cards.sort(key=lambda c: str(c["paper_id"]))
         return cards
+
+    def list_paper_cards_paged(
+        self,
+        query: str = "",
+        review_filter: str = "all",
+        intro_filter: str = "all",
+        sort_by: str = "id_desc",
+        snapshot_filter: str = "all",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        """Return paginated paper cards with total counts and clamped page bounds."""
+        total_all = len(self.list_papers())
+        filtered = self.list_paper_cards(
+            query=query,
+            review_filter=review_filter,
+            intro_filter=intro_filter,
+            sort_by=sort_by,
+            snapshot_filter=snapshot_filter,
+        )
+        size = max(1, int(page_size))
+        total_filtered = len(filtered)
+        total_pages = max(1, (total_filtered + size - 1) // size)
+        clamped_page = max(1, min(int(page), total_pages))
+        start = (clamped_page - 1) * size
+        end = start + size
+        return {
+            "items": filtered[start:end],
+            "total_all": total_all,
+            "total_filtered": total_filtered,
+            "page": clamped_page,
+            "page_size": size,
+            "total_pages": total_pages,
+        }
 
     def translate_paper_intro(
         self,

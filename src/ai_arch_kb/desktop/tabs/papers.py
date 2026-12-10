@@ -1,0 +1,846 @@
+"""Tab 2: Collapsible paper import tools, paginated paper library, and modal dual-source reader."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from nicegui import run, ui
+
+from ai_arch_kb.desktop.ui_shared import (
+    UIContext,
+    copy_to_clipboard,
+    open_local_path,
+    render_markdown_with_math_html,
+    run_with_button_loading,
+)
+
+
+def build_papers_tab(ctx: UIContext) -> None:
+    controller = ctx.controller
+    state: dict[str, Any] = {
+        "page": 1,
+        "page_size": 20,
+        "reader_pid": "",
+    }
+
+    # --- Modal Dual-Source Paper Reader & Format Fix Dialog ---
+    reader_dialog = ui.dialog().props("persistent")
+    with reader_dialog, ui.card().classes("w-[92vw] max-w-6xl max-h-[90vh] flex flex-col gap-2"):
+        with ui.row().classes("w-full items-center justify-between"):
+            reader_title = ui.label("双源本对照阅读器").classes("text-base font-bold")
+            with ui.row().classes("items-center gap-2"):
+                max_claims_in = ui.number(
+                    "抽取上限",
+                    value=8,
+                    min=1,
+                    max=20,
+                    step=1,
+                ).classes("w-24")
+                reader_extract_btn = ui.button("一档抽取结论").props("dense color=accent")
+                reader_reparse_btn = ui.button("重新解析").props("dense color=secondary")
+                ui.button(
+                    "复制全文 MD",
+                    on_click=lambda: _copy_reader_md(),
+                ).props("dense flat")
+                ui.button("关闭", on_click=reader_dialog.close).props("dense flat color=grey")
+
+        reader_status = ui.label("").classes("text-xs text-slate-300")
+        with ui.tabs().classes("w-full bg-slate-800 rounded") as reader_tabs:
+            rtab_view = ui.tab("渲染阅读与格式预警")
+            rtab_edit = ui.tab("在线编辑与格式修复")
+
+        with ui.tab_panels(reader_tabs, value=rtab_view).classes("w-full flex-1 overflow-y-auto"):
+            with ui.tab_panel(rtab_view).classes("p-1"):
+                reader_warnings_box = ui.column().classes("w-full gap-2 mb-3 kb-selectable")
+                reader_md_html = ui.html("", sanitize=False).classes(
+                    "w-full max-h-[56vh] overflow-y-auto bg-slate-900 p-4 rounded "
+                    "kb-selectable kb-math-view kb-math-target"
+                )
+            with ui.tab_panel(rtab_edit).classes("p-1"):
+                ui.label(
+                    "格式规范：行内公式用成对 $...$，块级公式用 $$...$$，"
+                    "普通美元金额写 USD 或 \\$。保存时自动临时解锁底盘并立即回锁。"
+                ).classes("text-xs text-slate-400")
+                reader_md_editor = (
+                    ui.textarea(label="编辑当前论文 paper.md")
+                    .classes("w-full font-mono text-xs mt-1")
+                    .props("rows=18")
+                )
+                with ui.row().classes("w-full items-center gap-3 mt-2"):
+                    reader_note_in = ui.input(
+                        "人工确认备注（可选，例如：空章节为父标题，已核对原文）"
+                    ).classes("flex-1")
+                    ui.button(
+                        "保存修改并重新校验格式",
+                        on_click=lambda: _save_reader_md(),
+                    ).props("color=primary")
+                    ui.button(
+                        "人工确认无误（放行）",
+                        on_click=lambda: _confirm_reader_paper(),
+                    ).props("color=positive")
+
+    def _copy_reader_md() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+        bundle = controller.read_paper_bundle(pid)
+        copy_to_clipboard(str(bundle["markdown"]), f"已复制 {pid} 的完整 Markdown 原文")
+
+    def _save_reader_md() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+        try:
+            rem = controller.save_edited_paper_markdown(pid, str(reader_md_editor.value or ""))
+            open_paper_reader(pid, open_dialog=False)
+            ctx.emit("papers", "overview")
+            ui.notify(
+                f"已保存并重新校验：剩余 {len(rem)} 条预警（底盘已自动回锁）",
+                type="positive" if not rem else "info",
+            )
+        except Exception as exc:
+            ui.notify(f"保存失败: {exc}", type="negative")
+
+    def _confirm_reader_paper() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+        controller.mark_paper_format_reviewed(
+            pid,
+            note=str(reader_note_in.value or "人工核对确认无误"),
+        )
+        open_paper_reader(pid, open_dialog=False)
+        ctx.emit("papers", "overview")
+        ui.notify(f"{pid} 已确认格式无误并放行", type="positive")
+
+    async def _do_reader_reparse() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+
+        async def _task() -> None:
+            try:
+                parsed = await run.io_bound(controller.reparse_paper, pid)
+                open_paper_reader(pid, open_dialog=False)
+                ctx.emit("papers", "overview")
+                ui.notify(
+                    f"已重解析 {pid} 公式与锚点（剩余预警 {len(parsed.warnings)} 条）",
+                    type="positive",
+                )
+            except Exception as exc:
+                ui.notify(f"重解析失败: {exc}", type="negative")
+
+        await run_with_button_loading(reader_reparse_btn, _task)
+
+    async def _do_reader_extract() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+
+        async def _task() -> None:
+            limit_val = max(1, int(max_claims_in.value or 8))
+            reader_status.text = f"正在调用一档模型抽取 {pid} 并执行锚点硬校验..."
+            try:
+                rep = await run.io_bound(controller.extract_claims_for_paper, pid, limit_val)
+                summary = (
+                    f"抽取完成：{pid} | 入审阅队列 {len(rep.queued_items)} 条 | "
+                    f"重抽 {rep.retried_count} 次 | 拒绝 {len(rep.rejected_outcomes)} 条"
+                )
+                reader_status.text = summary
+                ui.notify(summary, type="positive")
+                ctx.emit("review", "header", "overview")
+            except Exception as exc:
+                reader_status.text = f"抽取失败: {exc}"
+                ui.notify(f"自动抽取失败: {exc}", type="negative")
+
+        await run_with_button_loading(reader_extract_btn, _task)
+
+    reader_reparse_btn.on_click(_do_reader_reparse)
+    reader_extract_btn.on_click(_do_reader_extract)
+
+    def open_paper_reader(target_pid: str, open_dialog: bool = True) -> None:
+        state["reader_pid"] = target_pid
+        bundle = controller.read_paper_bundle(target_pid)
+        card = controller.get_paper_card(target_pid)
+        reader_title.text = f"[{target_pid}] {card['title']}"
+        reader_status.text = (
+            f"格式状态: {card['format_status']} | 锚点: {card['anchor_count']} | "
+            f"预警: {card['warning_count']}"
+        )
+        reader_md_html.set_content(render_markdown_with_math_html(str(bundle["markdown"])))
+        reader_md_editor.value = str(bundle["markdown"])
+        reader_note_in.value = str(card.get("format_review_note", ""))
+
+        reader_warnings_box.clear()
+        with reader_warnings_box:
+            if card["format_reviewed"]:
+                note_txt = card["format_review_note"] or "无"
+                ui.label(f"该论文已由人工确认格式无误（备注：{note_txt}）。").classes(
+                    "text-xs text-teal-300 font-semibold"
+                )
+            details = card["warning_details"]
+            if details:
+                ui.label(f"检测到 {len(details)} 处格式预警（含位置与修复方式）：").classes(
+                    "text-red-400 font-semibold text-sm"
+                )
+                for wd in details:
+                    excerpt_txt = str(wd["excerpt"])
+                    with ui.card().classes(
+                        "w-full bg-red-950/30 border border-red-800/50 p-2 kb-selectable"
+                    ):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label(
+                                f"[{wd['code_zh']}] #{wd['anchor_id']}（{wd['anchor_title']}）"
+                            ).classes("text-xs font-semibold text-red-300")
+                            ui.button(
+                                "复制片段",
+                                on_click=lambda txt=excerpt_txt: copy_to_clipboard(
+                                    txt, "已复制出错原文片段"
+                                ),
+                            ).props("dense flat size=sm")
+                        ui.html(
+                            render_markdown_with_math_html(f"**出错原文片段：** {excerpt_txt}"),
+                            sanitize=False,
+                        ).classes("text-xs text-slate-200 kb-math-target kb-selectable")
+                        ui.label(f"如何修复：{wd['fix_hint']}").classes("text-xs text-amber-300")
+            else:
+                ui.label("未发现结构或公式异常预警，格式完全正常。").classes(
+                    "text-xs text-emerald-400"
+                )
+
+        if open_dialog:
+            reader_tabs.value = rtab_view
+            reader_dialog.open()
+        ui.run_javascript("setTimeout(() => window.kbRenderMath(), 100);")
+
+    # --- Collapsible Import & Discovery Drawer ---
+    with ui.expansion(
+        "导入新论文 / 批量 CSV 导入 / arXiv 自动发现（点击展开）",
+        value=False,
+    ).classes("w-full bg-slate-900/70 rounded"):
+        with ui.row().classes("w-full gap-4"):
+            with ui.card().classes("flex-1"):
+                ui.label("在线拉取 arXiv HTML 论文").classes("font-semibold text-sm")
+                with ui.row().classes("w-full items-center gap-2"):
+                    arxiv_in = ui.input("arXiv ID（例如 2405.04434）").classes("flex-1")
+                    arxiv_btn = ui.button("拉取并归档").props("color=primary dense")
+
+                async def do_ingest_arxiv() -> None:
+                    aid = (arxiv_in.value or "").strip()
+                    if not aid:
+                        ui.notify("请输入 arXiv ID。", type="warning")
+                        return
+
+                    async def _task() -> None:
+                        try:
+                            parsed = await run.io_bound(controller.ingest_arxiv, aid)
+                            ui.notify(
+                                f"已归档 {parsed.paper_id}（锚点 {len(parsed.anchors)}，"
+                                f"预警 {len(parsed.warnings)}）",
+                                type="positive",
+                            )
+                            ctx.emit("papers", "header", "overview")
+                        except Exception as exc:
+                            ui.notify(f"拉取失败: {exc}", type="negative")
+
+                    await run_with_button_loading(arxiv_btn, _task)
+
+                arxiv_btn.on_click(do_ingest_arxiv)
+
+            with ui.card().classes("flex-1"):
+                ui.label("导入本地可信 HTML 论文").classes("font-semibold text-sm")
+                with ui.row().classes("w-full items-center gap-2"):
+                    local_id = ui.input("论文 ID").classes("w-32")
+                    local_path = ui.input("本地 .html 完整路径").classes("flex-1")
+                    local_btn = ui.button("导入").props("color=secondary dense")
+
+                def do_ingest_local() -> None:
+                    try:
+                        parsed = controller.ingest_local_html(
+                            local_id.value, Path(local_path.value)
+                        )
+                        ui.notify(
+                            f"已归档 {parsed.paper_id}（锚点 {len(parsed.anchors)}，"
+                            f"预警 {len(parsed.warnings)}）",
+                            type="positive",
+                        )
+                        ctx.emit("papers", "header", "overview")
+                    except Exception as exc:
+                        ui.notify(f"导入失败: {exc}", type="negative")
+
+                local_btn.on_click(do_ingest_local)
+
+        # CSV Batch Import
+        with ui.card().classes("w-full mt-3"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("批量 CSV 导入 arXiv 论文（可视化选择 + 自动跳过已缓存）").classes(
+                    "font-semibold text-sm"
+                )
+                with ui.row().classes("gap-2"):
+                    ui.button(
+                        "打开论文落盘目录 ↗",
+                        on_click=lambda: open_local_path(controller.config.sources_dir),
+                    ).props("dense flat size=sm")
+                    ui.button(
+                        "打开 CSV 目录 ↗",
+                        on_click=lambda: open_local_path(controller.default_catalog_path().parent),
+                    ).props("dense flat size=sm")
+
+            default_csv = controller.default_catalog_path()
+            available_csvs = [str(p) for p in controller.list_available_csv_files()]
+            selected_csv_ids: set[str] = set()
+
+            with ui.row().classes("w-full items-center gap-3"):
+                csv_preset_in = ui.select(
+                    options=available_csvs or [str(default_csv)],
+                    value=str(default_csv) if default_csv.exists() else None,
+                    label="内置 CSV 目录",
+                ).classes("w-64")
+                csv_path_in = ui.input(
+                    "自定义 CSV 路径",
+                    value=str(default_csv) if default_csv.exists() else "",
+                ).classes("flex-1")
+                csv_cat_in = ui.select(
+                    options=["全部"] + controller.list_csv_categories(default_csv),
+                    value="全部",
+                    label="方向筛选",
+                ).classes("w-40")
+                csv_kw_in = ui.input("关键词筛选").classes("w-44").props("debounce=250")
+                csv_limit_in = ui.number("批量上限", value=5, min=0, step=1).classes("w-24")
+
+            csv_preview_count = ui.label("").classes("text-xs text-slate-400")
+            csv_preview_box = ui.column().classes(
+                "w-full max-h-48 overflow-y-auto bg-slate-900/80 p-2 rounded gap-1"
+            )
+            csv_status_label = ui.label("").classes("text-xs text-slate-300")
+
+            def render_csv_preview() -> None:
+                csv_preview_box.clear()
+                target = Path(csv_path_in.value.strip()) if csv_path_in.value else None
+                if target is None or not target.exists():
+                    csv_preview_count.text = "CSV 文件不存在，请检查路径。"
+                    return
+                cat_val = csv_cat_in.value
+                cat = None if cat_val in (None, "", "全部") else str(cat_val)
+                rows = controller.preview_csv_papers(
+                    target, category=cat, query=str(csv_kw_in.value or "")
+                )
+                imported_cnt = sum(1 for r in rows if r["already_imported"])
+                csv_preview_count.text = (
+                    f"匹配 CSV 论文 {len(rows)} 篇（已导入 {imported_cnt} | "
+                    f"已勾选 {len(selected_csv_ids)}）"
+                )
+                with csv_preview_box:
+                    for r in rows[:50]:
+                        aid = str(r["arxiv_id"])
+                        with ui.row().classes("w-full items-center gap-2"):
+
+                            def _toggle(e: Any, target_aid: str = aid) -> None:
+                                if e.value:
+                                    selected_csv_ids.add(target_aid)
+                                else:
+                                    selected_csv_ids.discard(target_aid)
+                                csv_preview_count.text = (
+                                    f"匹配 CSV 论文 {len(rows)} 篇（已导入 {imported_cnt} | "
+                                    f"已勾选 {len(selected_csv_ids)}）"
+                                )
+
+                            ui.checkbox(value=aid in selected_csv_ids, on_change=_toggle).props(
+                                "dense"
+                            )
+                            ui.badge(aid, color="primary").props("outline")
+                            ui.badge(
+                                "已导入" if r["already_imported"] else "未导入",
+                                color="positive" if r["already_imported"] else "grey",
+                            )
+                            ui.label(f"[{r['category']}] ({r['year']}) {r['title']}").classes(
+                                "text-xs text-slate-200"
+                            )
+
+            def on_csv_preset_change(e: Any) -> None:
+                if e.value:
+                    csv_path_in.value = str(e.value)
+                    target = Path(str(e.value))
+                    csv_cat_in.options = ["全部"] + controller.list_csv_categories(target)
+                    csv_cat_in.value = "全部"
+                    csv_cat_in.update()
+                    selected_csv_ids.clear()
+                    render_csv_preview()
+
+            csv_preset_in.on_value_change(on_csv_preset_change)
+            csv_cat_in.on_value_change(lambda _e: render_csv_preview())
+            csv_kw_in.on_value_change(lambda _e: render_csv_preview())
+
+            with ui.row().classes("items-center gap-2 mt-2"):
+                ui.button("加载/刷新 CSV 列表", on_click=render_csv_preview).props("dense flat")
+
+                def _select_unimported() -> None:
+                    target = Path(csv_path_in.value.strip())
+                    cat_val = csv_cat_in.value
+                    cat = None if cat_val in (None, "", "全部") else str(cat_val)
+                    rows = controller.preview_csv_papers(
+                        target, category=cat, query=str(csv_kw_in.value or "")
+                    )
+                    for r in rows[:50]:
+                        if not r["already_imported"]:
+                            selected_csv_ids.add(str(r["arxiv_id"]))
+                    render_csv_preview()
+
+                ui.button("全选未导入", on_click=_select_unimported).props("dense flat")
+
+                def _clear_selected_csv() -> None:
+                    selected_csv_ids.clear()
+                    render_csv_preview()
+
+                ui.button("清空勾选", on_click=_clear_selected_csv).props("dense flat")
+                ingest_sel_btn = ui.button("导入已勾选").props("dense color=primary")
+                ingest_batch_btn = ui.button("按分类批量导入").props("dense color=positive")
+
+            async def do_ingest_selected_csv() -> None:
+                target = Path(csv_path_in.value.strip())
+                if not target.exists() or not selected_csv_ids:
+                    ui.notify("请确认 CSV 存在并已勾选论文。", type="warning")
+                    return
+
+                async def _task() -> None:
+                    ids_to_import = sorted(selected_csv_ids)
+                    csv_status_label.text = f"正在导入 {len(ids_to_import)} 篇论文..."
+                    try:
+                        report = await run.io_bound(
+                            controller.ingest_selected_csv_ids, target, ids_to_import
+                        )
+                        summary = (
+                            f"完成：总计 {report.total_rows} | 新拉取 {len(report.succeeded)} | "
+                            f"跳过 {len(report.skipped_cached)} | 失败 {len(report.failed)}"
+                        )
+                        csv_status_label.text = summary
+                        selected_csv_ids.difference_update(report.succeeded)
+                        ui.notify(summary, type="positive")
+                        render_csv_preview()
+                        ctx.emit("papers", "header", "overview")
+                    except Exception as exc:
+                        csv_status_label.text = f"导入失败: {exc}"
+                        ui.notify(f"导入失败: {exc}", type="negative")
+
+                await run_with_button_loading(ingest_sel_btn, _task)
+
+            async def do_ingest_csv() -> None:
+                target = Path(csv_path_in.value.strip())
+                if not target.exists():
+                    ui.notify(f"CSV 文件不存在: {target}", type="negative")
+                    return
+
+                async def _task() -> None:
+                    cat_val = csv_cat_in.value
+                    cat = None if cat_val in (None, "", "全部") else str(cat_val)
+                    lim_val = int(csv_limit_in.value or 0)
+                    lim = lim_val if lim_val > 0 else None
+                    csv_status_label.text = "正在后台批量拉取..."
+                    try:
+                        report = await run.io_bound(controller.ingest_csv, target, cat, lim)
+                        summary = (
+                            f"完成：总计 {report.total_rows} | 新拉取 {len(report.succeeded)} | "
+                            f"跳过 {len(report.skipped_cached)} | 失败 {len(report.failed)}"
+                        )
+                        csv_status_label.text = summary
+                        ui.notify(summary, type="positive")
+                        render_csv_preview()
+                        ctx.emit("papers", "header", "overview")
+                    except Exception as exc:
+                        csv_status_label.text = f"批量导入失败: {exc}"
+                        ui.notify(f"批量导入失败: {exc}", type="negative")
+
+                await run_with_button_loading(ingest_batch_btn, _task)
+
+            ingest_sel_btn.on_click(do_ingest_selected_csv)
+            ingest_batch_btn.on_click(do_ingest_csv)
+
+        # AI + Programmatic arXiv Discovery
+        with ui.card().classes("w-full mt-3"):
+            ui.label("自动化发现新 arXiv 论文并追加到 CSV").classes("font-semibold text-sm")
+            with ui.row().classes("w-full items-center gap-3"):
+                disc_topic_in = ui.input("研究主题（如：稀疏注意力、MoE 路由）").classes("flex-1")
+                disc_cat_in = ui.input("目标分类（留空自动）").classes("w-40")
+                disc_max_in = ui.number("每查询上限", value=8, min=1, max=30, step=1).classes(
+                    "w-24"
+                )
+                disc_ai_sw = ui.switch("AI 扩展", value=True)
+                disc_btn = ui.button("自动检索并追加 CSV").props("dense color=accent")
+            disc_status = ui.label("").classes("text-xs text-slate-300")
+
+            async def do_discover_arxiv() -> None:
+                topic = (disc_topic_in.value or "").strip()
+                if not topic:
+                    ui.notify("请输入研究主题。", type="warning")
+                    return
+
+                async def _task() -> None:
+                    target_csv = (
+                        Path(csv_path_in.value.strip())
+                        if csv_path_in.value and csv_path_in.value.strip()
+                        else controller.default_catalog_path()
+                    )
+                    disc_status.text = "正在查询 arXiv 官方 API..."
+                    try:
+                        rep = await run.io_bound(
+                            controller.discover_arxiv_to_csv,
+                            topic,
+                            target_csv,
+                            (disc_cat_in.value or "").strip(),
+                            bool(disc_ai_sw.value),
+                            max(1, int(disc_max_in.value or 8)),
+                            True,
+                        )
+                        summary = (
+                            f"新增 {len(rep.added_rows)} 篇写入 CSV | "
+                            f"去重跳过 {rep.skipped_existing} 篇"
+                        )
+                        disc_status.text = summary
+                        ui.notify(summary, type="positive")
+                        ctx.emit("header")
+                    except Exception as exc:
+                        disc_status.text = f"自动发现失败: {exc}"
+                        ui.notify(f"自动发现失败: {exc}", type="negative")
+
+                await run_with_button_loading(disc_btn, _task)
+
+            disc_btn.on_click(do_discover_arxiv)
+
+    # --- Main Paper Library Card (Paginated + Debounced) ---
+    with ui.card().classes("w-full mt-3"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("已归档论文库（分页浏览 · 点击卡片直接弹窗阅读与修复）").classes(
+                "font-semibold"
+            )
+            with ui.row().classes("gap-2"):
+                batch_extract_btn = ui.button("批量抽取 5 篇结论").props("dense color=accent")
+                batch_snap_btn = ui.button("一键拉取全部纯代码快照").props("dense color=teal")
+                batch_trans_btn = ui.button("批量翻译缺失中文简介").props("dense color=secondary")
+                batch_reparse_btn = ui.button("批量重解析").props("dense flat")
+                ui.button("刷新", on_click=lambda: render_paper_cards()).props("dense flat")
+
+        batch_progress_label = ui.label("").classes("text-xs text-sky-300")
+
+        async def do_batch_extract() -> None:
+            async def _task() -> None:
+                batch_progress_label.text = "正在批量抽取最多 5 篇未抽取论文（一档模型）..."
+                res = await run.io_bound(controller.batch_extract_claims, None, 5, 8, True)
+                msg = (
+                    f"批量抽取完成：处理 {res['processed']} 篇 | 跳过 {res['skipped']} 篇 | "
+                    f"入审阅队列 {res['queued_total']} 条 | 失败 {len(res['failed'])} 篇"
+                )
+                batch_progress_label.text = msg
+                ctx.emit("review", "header", "overview")
+                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+
+            await run_with_button_loading(batch_extract_btn, _task)
+
+        async def do_batch_snapshot() -> None:
+            async def _task() -> None:
+                batch_progress_label.text = "正在批量浅克隆全部论文纯代码快照（--depth 1）..."
+                res = await run.io_bound(controller.snapshot_all_paper_repos, True)
+                msg = (
+                    f"纯代码快照完成：总计 {res['total']} | 新增 {len(res['succeeded'])} | "
+                    f"跳过 {len(res['skipped'])} | 失败 {len(res['failed'])}"
+                )
+                batch_progress_label.text = msg
+                ctx.emit("snapshots", "papers", "header", "overview")
+                ui.notify(msg, type="positive" if not res["failed"] else "warning")
+
+            await run_with_button_loading(batch_snap_btn, _task)
+
+        async def do_batch_translate() -> None:
+            async def _task() -> None:
+                cards = controller.list_paper_cards()
+                missing = [str(c["paper_id"]) for c in cards if not c["zh_intro"]]
+                if not missing:
+                    ui.notify("所有已导入论文均已有中文简介。", type="info")
+                    return
+                done = 0
+                for idx, pid in enumerate(missing, start=1):
+                    batch_progress_label.text = (
+                        f"正在翻译中文简介 {idx} / {len(missing)}（{pid}）..."
+                    )
+                    try:
+                        await run.io_bound(controller.translate_paper_intro, pid)
+                        done += 1
+                    except Exception as exc:
+                        ui.notify(f"翻译 {pid} 失败: {exc}", type="negative")
+                        break
+                batch_progress_label.text = f"已完成 {done} / {len(missing)} 篇论文中文简介翻译"
+                ctx.emit("papers", "header", "overview")
+                ui.notify(batch_progress_label.text, type="positive")
+
+            await run_with_button_loading(batch_trans_btn, _task)
+
+        async def do_batch_reparse() -> None:
+            async def _task() -> None:
+                batch_progress_label.text = "正在批量重解析全部论文的公式与图片..."
+                ok_cnt, errs = await run.io_bound(controller.reparse_all_papers)
+                msg = f"批量重解析完成：成功 {ok_cnt} 篇，失败 {len(errs)} 篇"
+                batch_progress_label.text = msg
+                ctx.emit("papers", "overview")
+                ui.notify(msg, type="positive" if not errs else "warning")
+
+            await run_with_button_loading(batch_reparse_btn, _task)
+
+        batch_extract_btn.on_click(do_batch_extract)
+        batch_snap_btn.on_click(do_batch_snapshot)
+        batch_trans_btn.on_click(do_batch_translate)
+        batch_reparse_btn.on_click(do_batch_reparse)
+
+        # Filters Row (Debounced)
+        with ui.row().classes("w-full items-center gap-3 mt-1"):
+            paper_search_in = (
+                ui.input("搜索论文（ID / 标题 / 作者 / 中文简介 / 仓库）")
+                .classes("flex-1")
+                .props("debounce=250 clearable")
+            )
+            paper_status_filter = ui.select(
+                options={"all": "全部格式", "ok": "格式正常", "needs_review": "待人工审查"},
+                value="all",
+                label="格式状态",
+            ).classes("w-36")
+            paper_intro_filter = ui.select(
+                options={"all": "全部简介", "translated": "已有中文", "untranslated": "待翻译"},
+                value="all",
+                label="中文简介",
+            ).classes("w-32")
+            paper_snap_filter = ui.select(
+                options={
+                    "all": "全部代码",
+                    "has_repo": "含代码仓",
+                    "pulled": "已拉快照",
+                    "unpulled": "待拉快照",
+                },
+                value="all",
+                label="代码快照",
+            ).classes("w-32")
+            paper_sort_in = ui.select(
+                options={
+                    "id_desc": "ID 倒序",
+                    "id_asc": "ID 正序",
+                    "warnings_desc": "预警降序",
+                    "title": "标题排序",
+                },
+                value="id_desc",
+                label="排序",
+            ).classes("w-32")
+            page_size_sel = ui.select(
+                options={10: "10/页", 20: "20/页", 50: "50/页"},
+                value=20,
+                label="每页",
+            ).classes("w-24")
+
+        # Pagination Bar
+        with ui.row().classes("w-full items-center justify-between mt-1"):
+            paper_count_label = ui.label("").classes("text-xs text-slate-400")
+            with ui.row().classes("items-center gap-2"):
+                prev_btn = ui.button("上一页").props("dense flat size=sm")
+                page_indicator = ui.label("1 / 1").classes("text-xs text-slate-300")
+                next_btn = ui.button("下一页").props("dense flat size=sm")
+
+        paper_cards_box = ui.column().classes("w-full gap-3 mt-2")
+
+        def _go_page(delta: int) -> None:
+            state["page"] = max(1, int(state["page"]) + delta)
+            render_paper_cards()
+
+        prev_btn.on_click(lambda: _go_page(-1))
+        next_btn.on_click(lambda: _go_page(1))
+
+        def _reset_and_render(_e: Any = None) -> None:
+            state["page"] = 1
+            state["page_size"] = int(page_size_sel.value or 20)
+            render_paper_cards()
+
+        def render_paper_cards() -> None:
+            paper_cards_box.clear()
+            paged = controller.list_paper_cards_paged(
+                query=str(paper_search_in.value or ""),
+                review_filter=str(paper_status_filter.value or "all"),
+                intro_filter=str(paper_intro_filter.value or "all"),
+                sort_by=str(paper_sort_in.value or "id_desc"),
+                snapshot_filter=str(paper_snap_filter.value or "all"),
+                page=int(state["page"]),
+                page_size=int(state["page_size"]),
+            )
+            state["page"] = paged["page"]
+            cards: list[dict[str, Any]] = paged["items"]
+            total_all = paged["total_all"]
+            total_filtered = paged["total_filtered"]
+            total_pages = paged["total_pages"]
+
+            paper_count_label.text = f"匹配 {total_filtered} / 共 {total_all} 篇"
+            page_indicator.text = f"第 {paged['page']} / {total_pages} 页"
+            if paged["page"] <= 1:
+                prev_btn.disable()
+            else:
+                prev_btn.enable()
+            if paged["page"] >= total_pages:
+                next_btn.disable()
+            else:
+                next_btn.enable()
+
+            with paper_cards_box:
+                if not cards:
+                    empty_msg = (
+                        "尚未导入论文，请展开上方导入工具拉取或批量导入。"
+                        if total_all == 0
+                        else "未找到匹配的已导入论文，请调整搜索词或筛选条件。"
+                    )
+                    ui.label(empty_msg).classes("text-slate-400 text-sm")
+                    return
+
+                for card in cards:
+                    pid = str(card["paper_id"])
+                    needs_review = bool(card["needs_review"])
+                    with ui.card().classes("w-full bg-slate-900/70"):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.badge(f"P{card['source_priority']}", color="indigo")
+                                ui.badge(pid, color="primary")
+                                ui.label(str(card["title"])).classes("font-semibold text-sm")
+                            with ui.row().classes("items-center gap-2"):
+                                if card["format_reviewed"]:
+                                    ui.badge("人工已确认", color="teal")
+                                elif needs_review:
+                                    ui.badge(
+                                        f"待审查（{card['warning_count']} 预警）",
+                                        color="negative",
+                                    )
+                                else:
+                                    ui.badge("格式正常", color="positive")
+                                ui.badge(f"锚点 {card['anchor_count']}", color="grey").props(
+                                    "outline"
+                                )
+
+                        meta_parts = []
+                        if card["published"]:
+                            meta_parts.append(f"发布: {card['published']}")
+                        if card["authors"]:
+                            authors_str = ", ".join(card["authors"][:4])
+                            if len(card["authors"]) > 4:
+                                authors_str += " et al."
+                            meta_parts.append(f"作者: {authors_str}")
+                        if meta_parts:
+                            ui.label(" | ".join(meta_parts)).classes("text-xs text-slate-400")
+
+                        with ui.row().classes("items-center gap-3 text-xs mt-1"):
+                            ui.link("arXiv 摘要 ↗", str(card["abs_url"]), new_tab=True).classes(
+                                "text-sky-400"
+                            )
+                            ui.link("HTML 原文 ↗", str(card["html_url"]), new_tab=True).classes(
+                                "text-sky-400"
+                            )
+                            ui.link("ar5iv ↗", str(card["ar5iv_url"]), new_tab=True).classes(
+                                "text-slate-400"
+                            )
+                            pulled_paths: dict[str, str] = card.get("pulled_snapshot_paths", {})
+                            for gh_url in card["github_urls"][:2]:
+                                repo_short = str(gh_url).rstrip("/").split("/")[-1]
+                                ui.link(
+                                    f"GitHub ↗ ({repo_short})",
+                                    str(gh_url),
+                                    new_tab=True,
+                                ).classes("text-emerald-400")
+                                if str(gh_url) in pulled_paths:
+                                    snap_local = pulled_paths[str(gh_url)]
+                                    ui.badge("已锁定快照", color="teal")
+                                    ui.button(
+                                        "打开源码 ↗",
+                                        on_click=lambda p_dir=snap_local: open_local_path(p_dir),
+                                    ).props("dense flat size=sm")
+                                else:
+
+                                    async def _snap_gh(target_url: str = str(gh_url)) -> None:
+                                        ui.notify(f"正在浅克隆: {target_url} ...", type="info")
+                                        try:
+                                            snap_dir = await run.io_bound(
+                                                controller.snapshot_repo, target_url, None, True
+                                            )
+                                            ctx.emit("snapshots", "papers", "header", "overview")
+                                            ui.notify(
+                                                f"纯代码快照已锁定：{snap_dir.name}",
+                                                type="positive",
+                                            )
+                                        except Exception as exc:
+                                            ui.notify(f"拉取失败: {exc}", type="negative")
+
+                                    ui.button("拉取快照", on_click=_snap_gh).props(
+                                        "dense flat size=sm color=emerald"
+                                    )
+
+                        if card["zh_intro"]:
+                            ui.label(f"中文简介：{card['zh_intro']}").classes(
+                                "text-sm text-emerald-200 mt-1"
+                            )
+                        elif card["first_paragraph"]:
+                            ui.label(f"原文首段：{str(card['first_paragraph'])[:240]}...").classes(
+                                "text-xs text-slate-300 mt-1"
+                            )
+
+                        with ui.row().classes("items-center gap-2 mt-2"):
+                            ui.button(
+                                "打开阅读器 / 修复格式",
+                                on_click=lambda target_pid=pid: open_paper_reader(target_pid),
+                            ).props("dense color=primary")
+
+                            if needs_review:
+
+                                def _confirm_ok(target_pid: str = pid) -> None:
+                                    controller.mark_paper_format_reviewed(
+                                        target_pid, note="桌面端人工核对确认无误"
+                                    )
+                                    ctx.emit("papers", "overview")
+                                    ui.notify(f"{target_pid} 已确认格式无误", type="positive")
+
+                                ui.button("确认格式无误", on_click=_confirm_ok).props(
+                                    "dense color=positive"
+                                )
+
+                            if not card["zh_intro"]:
+
+                                async def _translate_one(target_pid: str = pid) -> None:
+                                    try:
+                                        await run.io_bound(
+                                            controller.translate_paper_intro, target_pid
+                                        )
+                                        ctx.emit("papers", "header", "overview")
+                                        ui.notify(f"{target_pid} 中文简介翻译完成", type="positive")
+                                    except Exception as exc:
+                                        ui.notify(f"翻译失败: {exc}", type="negative")
+
+                                ui.button("翻译中文简介", on_click=_translate_one).props(
+                                    "dense color=secondary"
+                                )
+
+                            async def _extract_one(target_pid: str = pid) -> None:
+                                ui.notify(f"正在一档抽取 {target_pid} 候选结论...", type="info")
+                                try:
+                                    rep = await run.io_bound(
+                                        controller.extract_claims_for_paper, target_pid, 8
+                                    )
+                                    ctx.emit("review", "header", "overview")
+                                    msg = (
+                                        f"{target_pid} 抽取完成："
+                                        f"入审阅队列 {len(rep.queued_items)} 条"
+                                    )
+                                    ui.notify(msg, type="positive")
+                                except Exception as exc:
+                                    ui.notify(f"抽取失败: {exc}", type="negative")
+
+                            ui.button("一档抽取结论", on_click=_extract_one).props(
+                                "dense color=accent"
+                            )
+
+        paper_search_in.on_value_change(_reset_and_render)
+        paper_status_filter.on_value_change(_reset_and_render)
+        paper_intro_filter.on_value_change(_reset_and_render)
+        paper_snap_filter.on_value_change(_reset_and_render)
+        paper_sort_in.on_value_change(_reset_and_render)
+        page_size_sel.on_value_change(_reset_and_render)
+
+        ctx.on("papers", render_paper_cards)
+        render_paper_cards()
