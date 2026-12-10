@@ -1389,73 +1389,194 @@ def build_desktop_ui(controller: DesktopController) -> None:
             # --- Tab 4: Search, SAG2 Multi-Hop & Tier-3 Adversarial Challenger ---
             with ui.tab_panel(tab_search):
                 last_evidence: list[ClaimRecord] = []
+                selected_evidence_ids: set[str] = set()
 
-                with ui.row().classes("w-full items-center gap-3"):
-                    q_input = ui.input("输入检索问题或架构术语").classes("flex-1")
-                    pid_filter = ui.input("按 paper_id 过滤（可选）").classes("w-48")
-                    search_mode_in = ui.select(
-                        options={
-                            "bm25": "阶段 1: BM25（零成本）",
-                            "multihop": "SAG2 多跳 (DeepSeek)",
-                            "hybrid": "阶段 2: BM25 + Embedding 混合",
-                        },
-                        value="bm25",
-                        label="检索模式",
-                    ).classes("w-56")
-                results_box = ui.column().classes("w-full gap-2 mt-4")
+                with ui.card().classes("w-full"):
+                    ui.label("三模式知识检索（BM25 / SAG2 多跳 / 阶段 2 混合）").classes(
+                        "font-semibold"
+                    )
+                    with ui.row().classes("w-full items-center gap-3"):
+                        q_input = ui.input("输入检索问题或架构术语（支持中英文）").classes("flex-1")
+                        search_mode_in = ui.select(
+                            options={
+                                "bm25": "阶段 1: BM25（零成本）",
+                                "multihop": "SAG2 多跳 (DeepSeek)",
+                                "hybrid": "阶段 2: BM25 + Embedding 混合",
+                            },
+                            value="bm25",
+                            label="检索模式",
+                        ).classes("w-56")
+                    with ui.row().classes("w-full items-center gap-3 mt-1"):
+                        pid_filter = ui.input("paper_id 过滤（可选）").classes("w-40")
+                        ctype_filter = ui.select(
+                            options={
+                                "all": "全部类型",
+                                "principle": "principle（原理）",
+                                "mechanism": "mechanism（机理）",
+                                "assumption": "assumption（假设）",
+                                "result": "result（结论）",
+                                "boundary": "boundary（边界）",
+                            },
+                            value="all",
+                            label="结论类型",
+                        ).classes("w-44")
+                        prio_filter = ui.select(
+                            options={
+                                "0": "全部优先级",
+                                "1": "仅核心 P1",
+                                "2": "P1–P2",
+                                "3": "P1–P3",
+                            },
+                            value="0",
+                            label="来源优先级",
+                        ).classes("w-36")
+                        topk_in = ui.number("Top-K", value=10, min=1, max=30, step=1).classes(
+                            "w-24"
+                        )
+                        hops_in = ui.number("多跳上限", value=2, min=1, max=3, step=1).classes(
+                            "w-24"
+                        )
+                        search_btn = ui.button("执行检索").props("color=primary")
+
+                results_box = ui.column().classes("w-full gap-2 mt-4 kb-selectable")
 
                 async def do_search() -> None:
+                    query_txt = (q_input.value or "").strip()
+                    if not query_txt:
+                        ui.notify("请输入检索问题或关键词。", type="warning")
+                        return
                     results_box.clear()
                     try:
                         mode = str(search_mode_in.value or "bm25")
-                        if mode == "multihop":
-                            res = await run.io_bound(
-                                controller.search_multihop,
-                                q_input.value,
-                                10,
-                                pid_filter.value,
-                            )
-                            hits = res.evidence
-                            meta_line = (
-                                f"多跳执行: {res.hops_executed} 跳 | "
-                                f"降级: {res.degraded_to_hop1} | 命中: {len(hits)} 条"
-                            )
-                        elif mode == "hybrid":
-                            hits = await run.io_bound(
-                                controller.search_hybrid,
-                                q_input.value,
-                                10,
-                                pid_filter.value,
-                            )
-                            meta_line = f"阶段 2 混合检索（RRF + 本地缓存）命中: {len(hits)} 条"
-                        else:
-                            hits = controller.search_claims(
-                                q_input.value, paper_id=pid_filter.value
-                            )
-                            meta_line = f"阶段 1 BM25 命中: {len(hits)} 条"
+                        prio_int = int(prio_filter.value or "0")
+                        max_prio = prio_int if prio_int > 0 else None
+                        resp = await run.io_bound(
+                            controller.search_detailed,
+                            query_txt,
+                            mode,
+                            max(1, int(topk_in.value or 10)),
+                            pid_filter.value,
+                            str(ctype_filter.value or "all"),
+                            max_prio,
+                            max(1, min(3, int(hops_in.value or 2))),
+                        )
 
                         last_evidence.clear()
-                        last_evidence.extend(hits)
-                        if not challenge_dir_in.value and q_input.value.strip():
-                            challenge_dir_in.value = q_input.value.strip()
+                        selected_evidence_ids.clear()
+                        for hit in resp.hits:
+                            last_evidence.append(hit.claim)
+                            selected_evidence_ids.add(hit.claim.claim_id)
+
+                        if not challenge_dir_in.value:
+                            challenge_dir_in.value = query_txt
+
+                        if resp.mode == "multihop":
+                            meta_line = (
+                                f"SAG2 多跳执行: {resp.hops_executed} 跳 | "
+                                f"降级: {resp.degraded_to_hop1} | "
+                                f"收敛证据: {len(resp.hits)} 条"
+                            )
+                        elif resp.mode == "hybrid":
+                            meta_line = (
+                                f"阶段 2 混合检索（RRF）命中: {len(resp.hits)} 条 | "
+                                f"Embedding 缓存命中: {resp.cache_hits} / "
+                                f"新计算: {resp.cache_misses}"
+                            )
+                        else:
+                            meta_line = f"阶段 1 BM25 命中: {len(resp.hits)} 条"
 
                         with results_box:
-                            ui.label(meta_line).classes("text-xs text-slate-400")
-                            for h in hits:
-                                with ui.card().classes("w-full"):
-                                    ui.label(
-                                        f"[{h.claim_id}] {h.paper_id} #{h.source_anchor} "
-                                        f"(priority={h.source_priority})"
-                                    ).classes("font-semibold text-sm")
-                                    ui.label(f"{h.mechanism} -> {h.result}").classes("text-sm")
+                            ui.label(meta_line).classes("text-xs font-semibold text-sky-300")
+                            if resp.mode == "multihop" and len(resp.executed_queries) > 1:
+                                trace_txt = "  →  ".join(resp.executed_queries)
+                                ui.label(f"多跳检索轨迹：{trace_txt}").classes(
+                                    "text-xs text-slate-300 bg-slate-900/80 px-2 py-1 rounded"
+                                )
+                            if not resp.hits:
+                                ui.label(
+                                    "未命中已过审结论（请先在「人工审阅队列」过审写入 LanceDB）。"
+                                ).classes("text-sm text-slate-400")
+                            for hit in resp.hits:
+                                h = hit.claim
+                                with ui.card().classes("w-full bg-slate-900/75 kb-selectable"):
+                                    with ui.row().classes("w-full items-center justify-between"):
+                                        with ui.row().classes("items-center gap-2"):
+
+                                            def _toggle_ev(e: Any, cid: str = h.claim_id) -> None:
+                                                if e.value:
+                                                    selected_evidence_ids.add(cid)
+                                                else:
+                                                    selected_evidence_ids.discard(cid)
+
+                                            ui.checkbox(value=True, on_change=_toggle_ev).props(
+                                                "dense"
+                                            )
+                                            ui.badge(f"#{hit.rank}", color="primary")
+                                            ui.badge(h.claim_type, color="secondary").props(
+                                                "outline"
+                                            )
+                                            ui.label(
+                                                f"[{h.claim_id}] {h.paper_id} #{h.source_anchor}"
+                                            ).classes("font-semibold text-sm")
+                                        with ui.row().classes("items-center gap-2"):
+                                            ui.badge(f"P{h.source_priority}", color="grey").props(
+                                                "outline"
+                                            )
+                                            if resp.mode == "hybrid":
+                                                b_tag = (
+                                                    f"BM25 #{hit.bm25_rank}"
+                                                    if hit.bm25_rank
+                                                    else "BM25 -"
+                                                )
+                                                v_tag = (
+                                                    f"Vec #{hit.vector_rank} "
+                                                    f"(cos={hit.cosine_score})"
+                                                    if hit.vector_rank
+                                                    else "Vec -"
+                                                )
+                                                ui.badge(
+                                                    f"RRF={hit.rrf_score:.4f} | {b_tag} | {v_tag}",
+                                                    color="teal",
+                                                ).props("outline")
+
+                                            def _jump_paper(
+                                                target_pid: str = h.paper_id,
+                                            ) -> None:
+                                                tabs.value = tab_ingest
+                                                paper_select.value = target_pid
+                                                paper_select.update()
+
+                                            ui.button("跳到论文原文", on_click=_jump_paper).props(
+                                                "dense flat size=sm"
+                                            )
+
+                                    ui.html(
+                                        render_markdown_with_math_html(
+                                            f"**机理：** {h.mechanism}  \n**结论：** {h.result}"
+                                        ),
+                                        sanitize=False,
+                                    ).classes("text-sm kb-math-target kb-selectable")
                                     ui.label(f"规模边界: {h.scale_boundary}").classes(
                                         "text-xs text-amber-300"
                                     )
+                                    if hit.reason:
+                                        ui.label(f"SAG2 入选理由：{hit.reason}").classes(
+                                            "text-xs text-emerald-300"
+                                        )
+                                    if hit.source_excerpt:
+                                        src_txt = (
+                                            f"溯源锚点 (#{h.source_anchor})：{hit.source_excerpt}"
+                                        )
+                                        ui.label(src_txt).classes(
+                                            "text-xs text-slate-400 bg-slate-950/60 "
+                                            "p-2 rounded mt-1"
+                                        )
                         refresh_header()
                     except Exception as exc:
                         ui.notify(f"检索失败: {exc}", type="negative")
 
-                ui.button("执行检索", on_click=do_search).props("color=primary")
+                search_btn.on_click(do_search)
+                q_input.on("keydown.enter", do_search)
 
                 with ui.card().classes("w-full mt-4"):
                     ui.label("三档强制反方质询（deepseek-reasoner + 账本预扣 + 报告落盘）").classes(
@@ -1480,21 +1601,24 @@ def build_desktop_ui(controller: DesktopController) -> None:
                         if not direction:
                             ui.notify("请输入拟验证的研究方向。", type="warning")
                             return
-                        if not last_evidence:
+                        chosen_evidence = [
+                            c for c in last_evidence if c.claim_id in selected_evidence_ids
+                        ]
+                        if not chosen_evidence:
                             ui.notify(
-                                "请先执行检索以收敛证据（推荐开启 SAG2 多跳）。",
+                                "请先执行检索并至少勾选 1 条收敛证据（推荐开启 SAG2 多跳）。",
                                 type="warning",
                             )
                             return
                         challenge_status.text = (
-                            f"正在调用三档模型（deepseek-reasoner）基于 {len(last_evidence)} "
-                            "条收敛证据生成反方质询报告..."
+                            f"正在调用三档模型（deepseek-reasoner）基于 {len(chosen_evidence)} "
+                            "条已勾选证据生成反方质询报告..."
                         )
                         try:
                             saved = await run.io_bound(
                                 controller.run_direction_challenge,
                                 direction,
-                                list(last_evidence),
+                                chosen_evidence,
                             )
                             rep = saved.report
                             challenge_status.text = (

@@ -151,6 +151,7 @@ class MultiHopRetriever:
         query: str,
         paper_id: str | None = None,
         max_source_priority: int | None = None,
+        claim_type: str | None = None,
     ) -> MultiHopResult:
         # Hop 1: Initial recall
         hop1_candidates = self.store.search_bm25(
@@ -158,6 +159,7 @@ class MultiHopRetriever:
             limit=self.top_k,
             paper_id=paper_id,
             max_source_priority=max_source_priority,
+            claim_type=claim_type,
         )
         executed_queries = [query]
         if not hop1_candidates:
@@ -205,6 +207,7 @@ class MultiHopRetriever:
                     limit=self.top_k,
                     paper_id=paper_id,
                     max_source_priority=max_source_priority,
+                    claim_type=claim_type,
                 )
                 for hit in hits:
                     if hit.claim_id not in selected_by_id and hit.claim_id not in seen_batch_ids:

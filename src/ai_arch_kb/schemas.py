@@ -101,6 +101,29 @@ class MultiHopResult(BaseModel):
     executed_queries: list[str] = Field(default_factory=list)
 
 
+class SearchHit(BaseModel):
+    claim: ClaimRecord
+    rank: int = 1
+    bm25_rank: int | None = None
+    vector_rank: int | None = None
+    cosine_score: float | None = None
+    rrf_score: float = 0.0
+    reason: str = ""
+    source_excerpt: str = ""
+
+
+class SearchResponse(BaseModel):
+    mode: Literal["bm25", "multihop", "hybrid"]
+    query: str
+    hits: list[SearchHit] = Field(default_factory=list)
+    hops_executed: int = 1
+    degraded_to_hop1: bool = False
+    executed_queries: list[str] = Field(default_factory=list)
+    used_fallback: bool = False
+    cache_hits: int = 0
+    cache_misses: int = 0
+
+
 class ChallengeReport(BaseModel):
     feasibility: str
     conflicts: list[str] = Field(default_factory=list)

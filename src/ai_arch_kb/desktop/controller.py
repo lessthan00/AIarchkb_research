@@ -60,6 +60,8 @@ from ai_arch_kb.schemas import (
     ResourceSnapshot,
     ReviewItem,
     SavedChallengeReport,
+    SearchHit,
+    SearchResponse,
     ValidationOutcome,
 )
 from ai_arch_kb.store.lancedb_store import EmbeddingCache, KnowledgeStore, OpenAIEmbeddingClient
@@ -894,6 +896,130 @@ class DesktopController:
             "rejected_total": rejected_total,
             "failed": failed,
         }
+
+    def get_anchor_excerpt(self, paper_id: str, anchor_id: str, max_chars: int = 320) -> str:
+        anchors_file = self.config.sources_dir / paper_id / "anchors.json"
+        if not anchors_file.exists():
+            return ""
+        try:
+            anchors = json.loads(anchors_file.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        for a in anchors:
+            if str(a.get("anchor_id", "")) == anchor_id:
+                return str(a.get("text", "")).strip()[:max_chars]
+        return ""
+
+    def search_detailed(
+        self,
+        query: str,
+        mode: str = "bm25",
+        limit: int = 10,
+        paper_id: str | None = None,
+        claim_type: str | None = None,
+        max_source_priority: int | None = None,
+        max_hops: int | None = None,
+    ) -> SearchResponse:
+        """Unified 3-mode retrieval with scoring metadata, multi-hop trace, and anchor excerpts."""
+        clean_pid = paper_id.strip() if paper_id and paper_id.strip() else None
+        clean_type = (
+            claim_type.strip().lower()
+            if claim_type and claim_type.strip().lower() not in ("", "all")
+            else None
+        )
+        selected_mode = mode.strip().lower()
+
+        if selected_mode == "multihop":
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+            judge = DeepSeekBatchJudge(
+                api_key=api_key,
+                base_url=self.config.models.tier1_base_url,
+                model=self.config.models.tier1_model,
+                ledger=self.ledger,
+            )
+            hops = max_hops if max_hops is not None else self.config.max_retrieval_hops
+            retriever = MultiHopRetriever(
+                store=self.store,
+                judge=judge,
+                max_hops=max(1, min(3, hops)),
+                top_k=limit,
+            )
+            mh = retriever.retrieve(
+                query=query,
+                paper_id=clean_pid,
+                max_source_priority=max_source_priority,
+                claim_type=clean_type,
+            )
+            hits = [
+                SearchHit(
+                    claim=c,
+                    rank=idx,
+                    reason=mh.reasons.get(c.claim_id, ""),
+                    source_excerpt=self.get_anchor_excerpt(c.paper_id, c.source_anchor),
+                )
+                for idx, c in enumerate(mh.evidence, start=1)
+            ]
+            return SearchResponse(
+                mode="multihop",
+                query=query,
+                hits=hits,
+                hops_executed=mh.hops_executed,
+                degraded_to_hop1=mh.degraded_to_hop1,
+                executed_queries=mh.executed_queries,
+            )
+
+        if selected_mode == "hybrid":
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError(
+                    "OPENAI_API_KEY is required for Stage-2 hybrid embedding search."
+                )
+            embedder = OpenAIEmbeddingClient(
+                api_key=api_key,
+                model=self.config.models.embedding_model,
+                base_url=os.environ.get("OPENAI_BASE_URL", "").strip() or None,
+                ledger=self.ledger,
+            )
+            cache = EmbeddingCache(self.config.embedding_cache_path)
+            resp = self.store.search_hybrid_detailed(
+                query=query,
+                embed_fn=embedder,
+                cache=cache,
+                limit=limit,
+                paper_id=clean_pid,
+                max_source_priority=max_source_priority,
+                claim_type=clean_type,
+            )
+            for hit in resp.hits:
+                hit.source_excerpt = self.get_anchor_excerpt(
+                    hit.claim.paper_id, hit.claim.source_anchor
+                )
+            return resp
+
+        bm25_claims = self.store.search_bm25(
+            query=query,
+            limit=limit,
+            paper_id=clean_pid,
+            max_source_priority=max_source_priority,
+            claim_type=clean_type,
+        )
+        hits = [
+            SearchHit(
+                claim=c,
+                rank=idx,
+                bm25_rank=idx,
+                source_excerpt=self.get_anchor_excerpt(c.paper_id, c.source_anchor),
+            )
+            for idx, c in enumerate(bm25_claims, start=1)
+        ]
+        return SearchResponse(
+            mode="bm25",
+            query=query,
+            hits=hits,
+            executed_queries=[query],
+        )
 
     def search_claims(
         self,

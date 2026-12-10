@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,9 @@ from openai import OpenAI
 
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
-from ai_arch_kb.schemas import ClaimRecord
+from ai_arch_kb.schemas import ClaimRecord, SearchHit, SearchResponse
+
+_TOKEN_FALLBACK_RE = re.compile(r"[a-zA-Z0-9_=\-.%]+|[\u4e00-\u9fff]{2,}")
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -114,6 +117,9 @@ class EmbeddingCache:
     def make_key(paper_id: str, chunk_text: str) -> str:
         digest = hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:24]
         return f"{paper_id}:{digest}"
+
+    def has_key(self, paper_id: str, chunk_text: str) -> bool:
+        return self.make_key(paper_id, chunk_text) in self._data
 
     def get_or_compute(
         self,
@@ -265,12 +271,55 @@ class KnowledgeStore:
         table.create_index("search_text", config=FTS(), replace=True)
         return len(claims)
 
+    @staticmethod
+    def _build_predicates(
+        paper_id: str | None = None,
+        max_source_priority: int | None = None,
+        claim_type: str | None = None,
+    ) -> list[str]:
+        predicates: list[str] = []
+        if paper_id:
+            safe_paper_id = paper_id.replace("'", "''")
+            predicates.append(f"paper_id = '{safe_paper_id}'")
+        if max_source_priority is not None:
+            predicates.append(f"source_priority <= {int(max_source_priority)}")
+        if claim_type and claim_type.strip().lower() not in ("", "all"):
+            safe_type = claim_type.strip().lower().replace("'", "''")
+            predicates.append(f"claim_type = '{safe_type}'")
+        return predicates
+
+    def _substring_fallback(
+        self,
+        query: str,
+        limit: int,
+        paper_id: str | None = None,
+        max_source_priority: int | None = None,
+        claim_type: str | None = None,
+    ) -> list[ClaimRecord]:
+        tokens = [t.lower() for t in _TOKEN_FALLBACK_RE.findall(query) if len(t) >= 2]
+        if not tokens:
+            return []
+        candidates = self.list_claims(
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
+        scored: list[tuple[int, ClaimRecord]] = []
+        for claim in candidates:
+            hay = self._build_search_text(claim).lower()
+            hits = sum(1 for tok in tokens if tok in hay)
+            if hits > 0:
+                scored.append((hits, claim))
+        scored.sort(key=lambda pair: (-pair[0], pair[1].source_priority, pair[1].claim_id))
+        return [c for _score, c in scored[:limit]]
+
     def search_bm25(
         self,
         query: str,
         limit: int = 15,
         paper_id: str | None = None,
         max_source_priority: int | None = None,
+        claim_type: str | None = None,
     ) -> list[ClaimRecord]:
         if not self.db_dir.exists():
             return []
@@ -280,22 +329,30 @@ class KnowledgeStore:
         table = db.open_table(self.TABLE_NAME)
 
         search_builder = table.search(query, query_type="fts")
-        predicates: list[str] = []
-        if paper_id:
-            safe_paper_id = paper_id.replace("'", "''")
-            predicates.append(f"paper_id = '{safe_paper_id}'")
-        if max_source_priority is not None:
-            predicates.append(f"source_priority <= {int(max_source_priority)}")
+        predicates = self._build_predicates(
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
         if predicates:
             search_builder = search_builder.where(" AND ".join(predicates))
 
         rows: list[dict[str, Any]] = search_builder.limit(limit).to_list()
-        return [self._row_to_claim(r) for r in rows]
+        if rows:
+            return [self._row_to_claim(r) for r in rows]
+        return self._substring_fallback(
+            query=query,
+            limit=limit,
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
 
     def list_claims(
         self,
         paper_id: str | None = None,
         max_source_priority: int | None = None,
+        claim_type: str | None = None,
     ) -> list[ClaimRecord]:
         if not self.db_dir.exists():
             return []
@@ -304,16 +361,98 @@ class KnowledgeStore:
             return []
         table = db.open_table(self.TABLE_NAME)
         query_builder = table.search()
-        predicates: list[str] = []
-        if paper_id:
-            safe_paper_id = paper_id.replace("'", "''")
-            predicates.append(f"paper_id = '{safe_paper_id}'")
-        if max_source_priority is not None:
-            predicates.append(f"source_priority <= {int(max_source_priority)}")
+        predicates = self._build_predicates(
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
         if predicates:
             query_builder = query_builder.where(" AND ".join(predicates))
         rows: list[dict[str, Any]] = query_builder.limit(100_000).to_list()
         return [self._row_to_claim(r) for r in rows]
+
+    def search_hybrid_detailed(
+        self,
+        query: str,
+        embed_fn: Callable[[str], list[float]],
+        cache: EmbeddingCache,
+        limit: int = 15,
+        paper_id: str | None = None,
+        max_source_priority: int | None = None,
+        claim_type: str | None = None,
+        rrf_k: int = 60,
+    ) -> SearchResponse:
+        """Stage-2 hybrid retrieval returning full RRF, BM25 rank, cosine score & cache stats."""
+        bm25_hits = self.search_bm25(
+            query=query,
+            limit=max(limit * 2, 20),
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
+        all_claims = self.list_claims(
+            paper_id=paper_id,
+            max_source_priority=max_source_priority,
+            claim_type=claim_type,
+        )
+        if not all_claims:
+            return SearchResponse(mode="hybrid", query=query, executed_queries=[query])
+
+        q_vec = embed_fn(query)
+        scored_vec: list[tuple[float, ClaimRecord]] = []
+        cache_hits = 0
+        cache_misses = 0
+        for claim in all_claims:
+            chunk = self._build_search_text(claim)
+            if cache.has_key(claim.paper_id, chunk):
+                cache_hits += 1
+            else:
+                cache_misses += 1
+            c_vec = cache.get_or_compute(
+                paper_id=claim.paper_id,
+                chunk_text=chunk,
+                embed_fn=embed_fn,
+            )
+            scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
+        scored_vec.sort(key=lambda pair: pair[0], reverse=True)
+        top_vec = scored_vec[: max(limit * 2, 20)]
+
+        bm25_rank_map: dict[str, int] = {}
+        vec_rank_map: dict[str, int] = {}
+        cosine_map: dict[str, float] = {}
+        rrf_scores: dict[str, float] = {}
+        claim_by_id: dict[str, ClaimRecord] = {}
+
+        for rank, claim in enumerate(bm25_hits, start=1):
+            claim_by_id[claim.claim_id] = claim
+            bm25_rank_map[claim.claim_id] = rank
+            rrf_scores[claim.claim_id] = rrf_scores.get(claim.claim_id, 0.0) + 1.0 / (rrf_k + rank)
+        for rank, (cos, claim) in enumerate(top_vec, start=1):
+            claim_by_id[claim.claim_id] = claim
+            vec_rank_map[claim.claim_id] = rank
+            cosine_map[claim.claim_id] = round(cos, 4)
+            rrf_scores[claim.claim_id] = rrf_scores.get(claim.claim_id, 0.0) + 1.0 / (rrf_k + rank)
+
+        ranked_ids = sorted(rrf_scores, key=lambda cid: rrf_scores[cid], reverse=True)[:limit]
+        hits = [
+            SearchHit(
+                claim=claim_by_id[cid],
+                rank=idx,
+                bm25_rank=bm25_rank_map.get(cid),
+                vector_rank=vec_rank_map.get(cid),
+                cosine_score=cosine_map.get(cid),
+                rrf_score=round(rrf_scores[cid], 6),
+            )
+            for idx, cid in enumerate(ranked_ids, start=1)
+        ]
+        return SearchResponse(
+            mode="hybrid",
+            query=query,
+            hits=hits,
+            executed_queries=[query],
+            cache_hits=cache_hits,
+            cache_misses=cache_misses,
+        )
 
     def search_hybrid(
         self,
@@ -323,42 +462,21 @@ class KnowledgeStore:
         limit: int = 15,
         paper_id: str | None = None,
         max_source_priority: int | None = None,
+        claim_type: str | None = None,
         rrf_k: int = 60,
     ) -> list[ClaimRecord]:
-        """Stage-2 hybrid retrieval: Reciprocal Rank Fusion of BM25 + cached vector cosine."""
-        bm25_hits = self.search_bm25(
+        """Stage-2 hybrid retrieval returning ranked ClaimRecords."""
+        resp = self.search_hybrid_detailed(
             query=query,
-            limit=max(limit * 2, 20),
+            embed_fn=embed_fn,
+            cache=cache,
+            limit=limit,
             paper_id=paper_id,
             max_source_priority=max_source_priority,
+            claim_type=claim_type,
+            rrf_k=rrf_k,
         )
-        all_claims = self.list_claims(paper_id=paper_id, max_source_priority=max_source_priority)
-        if not all_claims:
-            return []
-
-        q_vec = embed_fn(query)
-        scored_vec: list[tuple[float, ClaimRecord]] = []
-        for claim in all_claims:
-            c_vec = cache.get_or_compute(
-                paper_id=claim.paper_id,
-                chunk_text=self._build_search_text(claim),
-                embed_fn=embed_fn,
-            )
-            scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
-        scored_vec.sort(key=lambda pair: pair[0], reverse=True)
-        vec_hits = [claim for _score, claim in scored_vec[: max(limit * 2, 20)]]
-
-        rrf_scores: dict[str, float] = {}
-        claim_by_id: dict[str, ClaimRecord] = {}
-        for rank, claim in enumerate(bm25_hits, start=1):
-            claim_by_id[claim.claim_id] = claim
-            rrf_scores[claim.claim_id] = rrf_scores.get(claim.claim_id, 0.0) + 1.0 / (rrf_k + rank)
-        for rank, claim in enumerate(vec_hits, start=1):
-            claim_by_id[claim.claim_id] = claim
-            rrf_scores[claim.claim_id] = rrf_scores.get(claim.claim_id, 0.0) + 1.0 / (rrf_k + rank)
-
-        ranked_ids = sorted(rrf_scores, key=lambda cid: rrf_scores[cid], reverse=True)
-        return [claim_by_id[cid] for cid in ranked_ids[:limit]]
+        return [h.claim for h in resp.hits]
 
     def count(self) -> int:
         if not self.db_dir.exists():
