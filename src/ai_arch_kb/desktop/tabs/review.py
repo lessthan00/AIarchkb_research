@@ -6,6 +6,7 @@ import threading
 
 from nicegui import run, ui
 
+from ai_arch_kb.config import default_auto_approve_clean
 from ai_arch_kb.desktop.ui_shared import (
     UIContext,
     render_markdown_with_math_html,
@@ -17,8 +18,8 @@ def build_review_tab(ctx: UIContext) -> None:
     controller = ctx.controller
 
     ui.label(
-        "结论入库审核闸门：无冲突结论默认抽取后自动入库（可在「API 与模型配置」切换开关）；"
-        "此队列仅集中处理数值/公式冲突项与历史待审项"
+        "结论入库审核闸门：无冲突结论已自动过审入库（可在「API 与模型配置」切换开关）；"
+        "此队列仅聚焦处理有数值/公式冲突的待复核项"
         "（AI 二审已开启 4 并发 + 断点续审，思考档位可在配置页调节）。"
     ).classes("text-xs text-slate-400 mb-1")
 
@@ -37,15 +38,6 @@ def build_review_tab(ctx: UIContext) -> None:
             label="审阅状态",
         ).classes("w-48")
 
-        def do_approve_clean() -> None:
-            ids = controller.approve_clean_claims(paper_id=str(rev_pid_filter.value or ""))
-            ctx.emit("review", "header", "overview")
-            ui.notify(
-                f"已批量过审并入库 {len(ids)} 条无冲突结论",
-                type="positive" if ids else "info",
-            )
-
-        ui.button("批量过审无冲突项", on_click=do_approve_clean).props("dense color=positive")
         only_conflict_sw = ui.switch("仅 AI 审冲突项", value=True)
         auto_apply_sw = ui.switch("AI 自动执行过审/驳回", value=False)
         ai_audit_btn = ui.button("AI 交叉二审").props("dense color=indigo")
@@ -114,6 +106,13 @@ def build_review_tab(ctx: UIContext) -> None:
 
     def render_review_queue() -> None:
         review_container.clear()
+        if default_auto_approve_clean():
+            auto_ids = controller.approve_clean_claims(
+                reviewer_note="Auto-approved (hard validation clean)"
+            )
+            if auto_ids:
+                ctx.emit("header", "overview")
+                ui.notify(f"已自动过审并入库 {len(auto_ids)} 条无冲突结论", type="positive")
         all_items = controller.list_review_queue()
         pending_all = [i for i in all_items if not i.approved]
         conflict_cnt = sum(
