@@ -15,6 +15,7 @@ from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
 from ai_arch_kb.health import clean_boilerplate_snapshots, run_kb_health_check
 from ai_arch_kb.ingest.arxiv_discovery import DeepSeekArxivQueryPlanner, discover_arxiv_papers
 from ai_arch_kb.ingest.arxiv_fetcher import (
+    _force_rmtree,
     fetch_arxiv_html_paper,
     ingest_arxiv_csv,
     save_source_bundle,
@@ -148,6 +149,9 @@ def cmd_ingest_html(
 @app.command("ingest-arxiv")
 def cmd_ingest_arxiv(
     arxiv_id: Annotated[str, typer.Argument(help="arXiv identifier, e.g. 2405.04434")],
+    force: Annotated[
+        bool, typer.Option("--force", help="Force re-download even if cached locally")
+    ] = False,
 ) -> None:
     """Fetch arXiv metadata + HTML and archive into read-only chassis."""
     cfg, perm, _store, _ledger = _ctx()
@@ -155,9 +159,29 @@ def cmd_ingest_arxiv(
         arxiv_id=arxiv_id,
         sources_dir=cfg.sources_dir,
         permission_controller=perm,
+        force=force,
     )
     console.print(f"[green]Fetched & archived arXiv paper:[/green] {bundle_dir}")
     console.print(f"Anchors: {len(parsed.anchors)} | Warnings: {len(parsed.warnings)}")
+
+
+@app.command("delete-paper")
+def cmd_delete_paper(
+    paper_id: Annotated[str, typer.Argument(help="Archived paper_id to delete")],
+) -> None:
+    """Delete an archived paper bundle from readonly_chassis/sources safely."""
+    cfg, perm, _store, _ledger = _ctx()
+    clean_id = paper_id.strip()
+    if "/" in clean_id or "\\" in clean_id or ".." in clean_id or not clean_id:
+        raise typer.BadParameter(f"Invalid paper_id: {paper_id}")
+    bundle_dir = cfg.sources_dir / clean_id
+    if not bundle_dir.exists():
+        console.print(f"[yellow]Paper not found:[/yellow] {clean_id}")
+        raise typer.Exit(code=1)
+    with perm.writable_scope(f"cli delete paper {clean_id}"):
+        _force_rmtree(bundle_dir)
+    PaperSummaryCache(cfg.staging_dir / "paper_summaries.json").delete(clean_id)
+    console.print(f"[green]Deleted paper bundle:[/green] {clean_id}")
 
 
 @app.command("ingest-csv")

@@ -25,11 +25,12 @@ def build_papers_tab(ctx: UIContext) -> None:
     }
 
     # --- Modal Dual-Source Paper Reader & Format Fix Dialog ---
+    delete_confirm_dialog = ui.dialog()
     reader_dialog = ui.dialog().props("persistent")
     with (
         reader_dialog,
         ui.card()
-        .style("width: 90vw; max-width: 1200px; max-height: 90vh;")
+        .style("width: 90vw; max-width: 1200px; height: 86vh;")
         .classes("column no-wrap gap-2 p-4"),
     ):
         with ui.row().classes("w-full items-center justify-between no-wrap"):
@@ -44,17 +45,26 @@ def build_papers_tab(ctx: UIContext) -> None:
                 ).classes("w-24")
                 reader_extract_btn = ui.button("一档抽取结论").props("dense color=accent")
                 reader_reparse_btn = ui.button("重新解析").props("dense color=secondary")
+                reader_refetch_btn = ui.button("重新拉取").props("dense color=teal")
                 ui.button(
                     "复制全文 MD",
                     on_click=lambda: _copy_reader_md(),
                 ).props("dense flat")
+                ui.button(
+                    "删除论文",
+                    on_click=lambda: delete_confirm_dialog.open(),
+                ).props("dense flat color=negative")
                 ui.button("关闭", on_click=reader_dialog.close).props("dense flat color=grey")
 
         reader_status = ui.label("").classes("text-xs text-slate-300")
 
-        with ui.column().classes("w-full flex-1 overflow-y-auto gap-3 pr-1"):
+        with (
+            ui.column()
+            .style("flex: 1 1 auto; min-height: 0; overflow-y: auto;")
+            .classes("w-full gap-3 pr-1")
+        ):
             reader_md_html = ui.html("", sanitize=False).classes(
-                "w-full max-h-[52vh] overflow-y-auto bg-slate-900 p-4 rounded "
+                "w-full min-h-[42vh] bg-slate-900 p-4 rounded "
                 "kb-selectable kb-math-view kb-math-target"
             )
             reader_warnings_box = ui.column().classes("w-full gap-2 kb-selectable")
@@ -83,6 +93,33 @@ def build_papers_tab(ctx: UIContext) -> None:
                         "人工确认无误（放行）",
                         on_click=lambda: _confirm_reader_paper(),
                     ).props("color=positive")
+
+    with delete_confirm_dialog, ui.card().classes("p-4 gap-3"):
+        ui.label("确认删除该论文？").classes("text-base font-bold text-red-400")
+        ui.label(
+            "将从只读底盘删除该论文的 HTML/Markdown/锚点缓存、"
+            "中文简介与待审核结论（自动回锁底盘）。"
+        ).classes("text-xs text-slate-300")
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("取消", on_click=delete_confirm_dialog.close).props("flat")
+
+            def _confirm_delete_paper() -> None:
+                pid = str(state["reader_pid"])
+                delete_confirm_dialog.close()
+                if not pid:
+                    return
+                try:
+                    ok = controller.delete_paper(pid)
+                    reader_dialog.close()
+                    ctx.emit("papers", "review", "header", "overview")
+                    ui.notify(
+                        f"已删除论文 {pid}" if ok else f"未找到论文 {pid}",
+                        type="positive" if ok else "warning",
+                    )
+                except Exception as exc:
+                    ui.notify(f"删除失败: {exc}", type="negative")
+
+            ui.button("确认删除", on_click=_confirm_delete_paper).props("color=negative")
 
     def _copy_reader_md() -> None:
         pid = str(state["reader_pid"])
@@ -160,7 +197,29 @@ def build_papers_tab(ctx: UIContext) -> None:
 
         await run_with_button_loading(reader_extract_btn, _task)
 
+    async def _do_reader_refetch() -> None:
+        pid = str(state["reader_pid"])
+        if not pid:
+            return
+
+        async def _task() -> None:
+            reader_status.text = f"正在从 arXiv / ar5iv 重新拉取 {pid}..."
+            try:
+                parsed = await run.io_bound(controller.refetch_paper, pid)
+                open_paper_reader(pid, open_dialog=False)
+                ctx.emit("papers", "header", "overview")
+                ui.notify(
+                    f"已重新拉取 {pid}（锚点 {len(parsed.anchors)}，预警 {len(parsed.warnings)}）",
+                    type="positive",
+                )
+            except Exception as exc:
+                reader_status.text = f"重新拉取失败: {exc}"
+                ui.notify(f"重新拉取失败: {exc}", type="negative")
+
+        await run_with_button_loading(reader_refetch_btn, _task)
+
     reader_reparse_btn.on_click(_do_reader_reparse)
+    reader_refetch_btn.on_click(_do_reader_refetch)
     reader_extract_btn.on_click(_do_reader_extract)
 
     def open_paper_reader(target_pid: str, open_dialog: bool = True) -> None:

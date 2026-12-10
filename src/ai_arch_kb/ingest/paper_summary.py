@@ -159,3 +159,11 @@ class PaperSummaryCache:
         data = self._load()
         data[paper_id] = zh_intro
         self._save(data)
+
+    def delete(self, paper_id: str) -> bool:
+        data = self._load()
+        if paper_id not in data:
+            return False
+        del data[paper_id]
+        self._save(data)
+        return True

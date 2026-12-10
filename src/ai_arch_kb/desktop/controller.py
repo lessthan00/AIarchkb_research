@@ -29,6 +29,7 @@ from ai_arch_kb.ingest.arxiv_discovery import (
 )
 from ai_arch_kb.ingest.arxiv_fetcher import (
     BatchIngestReport,
+    _force_rmtree,
     fetch_arxiv_html_paper,
     filter_paper_github_urls,
     ingest_arxiv_csv,
@@ -648,13 +649,59 @@ class DesktopController:
         )
         return parsed
 
-    def ingest_arxiv(self, arxiv_id: str) -> ParsedPaper:
+    def ingest_arxiv(self, arxiv_id: str, force: bool = False) -> ParsedPaper:
         _bundle_dir, parsed = fetch_arxiv_html_paper(
             arxiv_id=arxiv_id.strip(),
             sources_dir=self.config.sources_dir,
             permission_controller=self.permissions,
+            force=force,
         )
         return parsed
+
+    def refetch_paper(self, paper_id: str) -> ParsedPaper:
+        """Force re-download arXiv metadata + HTML and overwrite local source bundle."""
+        clean_id = paper_id.strip()
+        if "/" in clean_id or "\\" in clean_id or ".." in clean_id or not clean_id:
+            raise ValueError(f"Invalid paper_id: {paper_id}")
+        source_priority = 1
+        meta_path = self.config.sources_dir / clean_id / "meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                source_priority = int(meta.get("source_priority", 1) or 1)
+            except (OSError, ValueError):
+                pass
+        _bundle_dir, parsed = fetch_arxiv_html_paper(
+            arxiv_id=clean_id,
+            sources_dir=self.config.sources_dir,
+            permission_controller=self.permissions,
+            source_priority=source_priority,
+            force=True,
+        )
+        return parsed
+
+    def delete_paper(self, paper_id: str) -> bool:
+        """Safely delete an archived paper bundle, summary cache, review mark, and pending queue."""
+        clean_id = paper_id.strip()
+        if "/" in clean_id or "\\" in clean_id or ".." in clean_id or not clean_id:
+            raise ValueError(f"Invalid paper_id: {paper_id}")
+        bundle_dir = self.config.sources_dir / clean_id
+        if not bundle_dir.exists() or not bundle_dir.is_dir():
+            return False
+
+        with self.permissions.writable_scope(f"delete paper bundle {clean_id}"):
+            _force_rmtree(bundle_dir)
+
+        self.summary_cache.delete(clean_id)
+        reviews = self._load_paper_reviews()
+        if clean_id in reviews:
+            del reviews[clean_id]
+            self._save_paper_reviews(reviews)
+
+        for item in self.review_queue.list_all():
+            if not item.approved and item.claim.paper_id == clean_id:
+                self.review_queue.reject(item.claim.claim_id)
+        return True
 
     def default_catalog_path(self) -> Path:
         return Path(__file__).resolve().parents[3] / "catalogs" / "ai_architecture_papers.csv"

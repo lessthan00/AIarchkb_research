@@ -200,12 +200,13 @@ def fetch_arxiv_html_paper(
     backoff_seconds: float = 2.0,
     extra_github_url: str = "",
     source_priority: int = 1,
+    force: bool = False,
 ) -> tuple[Path, ParsedPaper]:
     """Fetch paper metadata from arXiv API and HTML (arxiv.org/html with ar5iv fallback)."""
     clean_id = arxiv_id.strip()
     bundle_dir = sources_dir / clean_id
     cached_html = bundle_dir / "paper.html"
-    if cached_html.exists():
+    if cached_html.exists() and not force:
         html = cached_html.read_text(encoding="utf-8")
         return bundle_dir, parse_paper_html(html, paper_id=clean_id)
 
