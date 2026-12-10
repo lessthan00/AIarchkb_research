@@ -140,6 +140,24 @@ def test_desktop_app_preserves_public_exports_and_katex_html() -> None:
     assert "$$E = mc^2$$" in html_out
 
 
+def test_render_markdown_normalizes_latexml_color_models_for_katex() -> None:
+    md = (
+        "$$ \\displaystyle\\boxed{\\color[rgb]{0,0,1}\\mathbf{c}_{t}^{KV}} "
+        "\\displaystyle=W^{DKV}\\mathbf{h}_{t}, \\tag{41} $$\n\n"
+        "Inline $\\textcolor[RGB]{255, 128, 0}{x}$ and "
+        "$\\color[HTML]{1a2b3c}y$ and $\\color[gray]{0.5}z$ "
+        "and $$ \\centering\\mathbf{S}_{t}\\@add@centering = 1 $$"
+    )
+    html_out = desktop_app.render_markdown_with_math_html(md)
+    assert "\\color[rgb]" not in html_out
+    assert "\\color{#0000ff}\\mathbf{c}_{t}^{KV}" in html_out
+    assert "\\textcolor{#ff8000}{x}" in html_out
+    assert "\\color{#1a2b3c}y" in html_out
+    assert "\\color{#808080}z" in html_out
+    assert "\\@add@centering" not in html_out
+    assert "\\centering" not in html_out
+
+
 def test_missing_figure_ref_does_not_trigger_needs_review(
     temp_runtime: Path,
     temp_external_store: Path,

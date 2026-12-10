@@ -18,6 +18,48 @@ from ai_arch_kb.desktop.controller import DesktopController
 
 _DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)(.+?)(?<!\\)\$")
+_LATEX_COLOR_MODEL_RE = re.compile(
+    r"\\(?P<cmd>text)?color\s*\[\s*(?P<model>rgb|RGB|HTML|gray)\s*\]\s*\{(?P<val>[^}]+)\}"
+)
+_LATEXML_NOOP_RE = re.compile(r"\\@add@centering|\\centering\b")
+
+
+def _clamp_byte(val: float) -> int:
+    return max(0, min(255, int(round(val))))
+
+
+def normalize_latex_for_katex(tex: str) -> str:
+    """Convert LaTeXML constructs unsupported by KaTeX (e.g. \\color[rgb]{...}) into KaTeX CSS."""
+
+    def _replace_color(match: re.Match[str]) -> str:
+        prefix = "\\textcolor" if match.group("cmd") else "\\color"
+        model = match.group("model")
+        raw_val = match.group("val").strip()
+        try:
+            if model == "rgb":
+                parts = [float(p.strip()) for p in raw_val.split(",")]
+                if len(parts) == 3:
+                    r, g, b = (_clamp_byte(c * 255.0) for c in parts)
+                    return f"{prefix}{{#{r:02x}{g:02x}{b:02x}}}"
+            elif model == "RGB":
+                parts = [float(p.strip()) for p in raw_val.split(",")]
+                if len(parts) == 3:
+                    r, g, b = (_clamp_byte(c) for c in parts)
+                    return f"{prefix}{{#{r:02x}{g:02x}{b:02x}}}"
+            elif model == "HTML":
+                hex_code = raw_val.lstrip("#").lower()
+                if len(hex_code) in (3, 6):
+                    return f"{prefix}{{#{hex_code}}}"
+            elif model == "gray":
+                g = _clamp_byte(float(raw_val) * 255.0)
+                return f"{prefix}{{#{g:02x}{g:02x}{g:02x}}}"
+        except ValueError:
+            pass
+        return f"{prefix}{{{raw_val}}}"
+
+    cleaned = _LATEX_COLOR_MODEL_RE.sub(_replace_color, tex)
+    return _LATEXML_NOOP_RE.sub("", cleaned)
+
 
 _KATEX_FILES: tuple[str, ...] = (
     "katex.min.css",
@@ -142,13 +184,15 @@ def render_markdown_with_math_html(md_text: str) -> str:
 
     def _stash_display(match: re.Match[str]) -> str:
         key = f"KBRENDERMATH{len(placeholders)}END"
-        escaped = html_lib.escape(match.group(1), quote=False)
+        normalized = normalize_latex_for_katex(match.group(1))
+        escaped = html_lib.escape(normalized, quote=False)
         placeholders[key] = f"$${escaped}$$"
         return key
 
     def _stash_inline(match: re.Match[str]) -> str:
         key = f"KBRENDERMATH{len(placeholders)}END"
-        escaped = html_lib.escape(match.group(1), quote=False)
+        normalized = normalize_latex_for_katex(match.group(1))
+        escaped = html_lib.escape(normalized, quote=False)
         placeholders[key] = f"${escaped}$"
         return key
 
