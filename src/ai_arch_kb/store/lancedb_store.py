@@ -123,6 +123,22 @@ class EmbeddingCache:
     def has_key(self, paper_id: str, chunk_text: str) -> bool:
         return self.make_key(paper_id, chunk_text) in self._data
 
+    def invalidate(self, paper_id: str, chunk_text: str) -> bool:
+        """Remove a single stale entry from the embedding cache."""
+        key = self.make_key(paper_id, chunk_text)
+        if key not in self._data:
+            return False
+        del self._data[key]
+        self._save()
+        return True
+
+    def clear(self) -> int:
+        """Clear all cached vectors atomically (e.g. when switching embedding models)."""
+        count = len(self._data)
+        self._data = {}
+        self._save()
+        return count
+
     def get_or_compute(
         self,
         paper_id: str,
@@ -216,6 +232,12 @@ class KnowledgeStore:
             ]
         )
 
+    def read_store_metadata(self) -> dict[str, Any] | None:
+        """Return parsed store_meta.json if present, else None."""
+        if not self._meta_path.exists():
+            return None
+        return dict(json.loads(self._meta_path.read_text(encoding="utf-8")))
+
     def lock_store_metadata(self) -> None:
         self.permission_controller.assert_writable("lock_store_metadata")
         self.db_dir.mkdir(parents=True, exist_ok=True)
@@ -225,6 +247,29 @@ class KnowledgeStore:
             "chunking_version": self.chunking_version,
         }
         self._meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def switch_embedding_model(
+        self,
+        embedding_model: str,
+        embedding_dimensions: int,
+        cache: EmbeddingCache | None = None,
+    ) -> dict[str, Any]:
+        """Safely switch embedding model: update store_meta.json and clear stale vector cache."""
+        self.permission_controller.assert_writable("switch_embedding_model")
+        prev = self.read_store_metadata() or {}
+        old_model = str(prev.get("embedding_model", self.embedding_model))
+        old_dim = int(prev.get("dimensions", self.embedding_dimensions))
+        self.embedding_model = embedding_model.strip()
+        self.embedding_dimensions = int(embedding_dimensions)
+        self.lock_store_metadata()
+        cleared = cache.clear() if cache is not None else 0
+        return {
+            "old_model": old_model,
+            "old_dimensions": old_dim,
+            "new_model": self.embedding_model,
+            "new_dimensions": self.embedding_dimensions,
+            "cleared_cache_entries": cleared,
+        }
 
     def verify_store_metadata(self) -> None:
         if not self._meta_path.exists():
@@ -414,6 +459,7 @@ class KnowledgeStore:
         rrf_k: int = 60,
     ) -> SearchResponse:
         """Stage-2 hybrid retrieval returning full RRF, BM25 rank, cosine score & cache stats."""
+        self.verify_store_metadata()
         bm25_hits = self.search_bm25(
             query=query,
             limit=max(limit * 2, 20),
@@ -435,15 +481,24 @@ class KnowledgeStore:
         cache_misses = 0
         for claim in all_claims:
             chunk = self._build_search_text(claim)
-            if cache.has_key(claim.paper_id, chunk):
-                cache_hits += 1
-            else:
-                cache_misses += 1
+            had_key = cache.has_key(claim.paper_id, chunk)
             c_vec = cache.get_or_compute(
                 paper_id=claim.paper_id,
                 chunk_text=chunk,
                 embed_fn=embed_fn,
             )
+            if len(c_vec) != len(q_vec):
+                cache.invalidate(claim.paper_id, chunk)
+                c_vec = cache.get_or_compute(
+                    paper_id=claim.paper_id,
+                    chunk_text=chunk,
+                    embed_fn=embed_fn,
+                )
+                cache_misses += 1
+            elif had_key:
+                cache_hits += 1
+            else:
+                cache_misses += 1
             scored_vec.append((_cosine_similarity(q_vec, c_vec), claim))
         scored_vec.sort(key=lambda pair: pair[0], reverse=True)
         top_vec = scored_vec[: max(limit * 2, 20)]

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
@@ -20,6 +21,7 @@ from ai_arch_kb.config import (
     build_provider_preset_settings,
     default_auto_approve_clean,
     fetch_remote_models,
+    infer_embedding_dimensions,
     probe_llm_endpoint,
     read_api_settings,
     resolve_llm_endpoint,
@@ -64,7 +66,7 @@ from ai_arch_kb.ingest.paper_summary import (
 )
 from ai_arch_kb.ingest.reviewer import ClaimAuditorProtocol, DeepSeekClaimAuditor
 from ai_arch_kb.ingest.validator import ClaimValidator, ReviewQueue, resolve_anchor_context
-from ai_arch_kb.ledger import BudgetLedger
+from ai_arch_kb.ledger import BudgetExceededError, BudgetLedger
 from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.retrieval.challenger import (
     DeepSeekChallengerClient,
@@ -135,6 +137,7 @@ class DesktopController:
             external_store_root=self.config.external_store_root,
             max_threads=self.config.max_cpu_threads,
         )
+        self._write_lock = threading.Lock()
 
     def initialize_system(self, background_lock: bool = False) -> None:
         for folder in (
@@ -186,7 +189,17 @@ class DesktopController:
         settings: dict[str, str],
         env_path: Path | None = None,
     ) -> Path:
-        saved_path = save_api_settings(settings, env_path=env_path)
+        prev_emb_model = self.config.models.embedding_model
+        prev_emb_dim = self.config.models.embedding_dimensions
+        effective_settings = dict(settings)
+        if (
+            "EMBEDDING_MODEL" in effective_settings
+            and effective_settings["EMBEDDING_MODEL"].strip()
+            and not str(effective_settings.get("EMBEDDING_DIMENSIONS", "")).strip()
+        ):
+            inferred = infer_embedding_dimensions(effective_settings["EMBEDDING_MODEL"])
+            effective_settings["EMBEDDING_DIMENSIONS"] = str(inferred)
+        saved_path = save_api_settings(effective_settings, env_path=env_path)
         refreshed = SystemConfig.from_env()
         self.config = SystemConfig(
             runtime_root=self.config.runtime_root,
@@ -200,7 +213,75 @@ class DesktopController:
         )
         self.ledger.single_call_budget_usd = self.config.single_call_budget_usd
         self.ledger.daily_budget_usd = self.config.daily_budget_usd
+
+        new_emb_model = self.config.models.embedding_model
+        new_emb_dim = self.config.models.embedding_dimensions
+        self.store.embedding_model = new_emb_model
+        self.store.embedding_dimensions = new_emb_dim
+
+        stored_meta = self.store.read_store_metadata()
+        meta_mismatched = stored_meta is not None and (
+            stored_meta.get("embedding_model") != new_emb_model
+            or int(stored_meta.get("dimensions", -1)) != new_emb_dim
+        )
+        if meta_mismatched or (
+            (new_emb_model != prev_emb_model or new_emb_dim != prev_emb_dim)
+            and (stored_meta is not None or self.config.embedding_cache_path.exists())
+        ):
+            cache = EmbeddingCache(self.config.embedding_cache_path)
+            with self.permissions.writable_scope(
+                f"sync embedding model {new_emb_model} ({new_emb_dim}d)",
+                target_paths=[self.config.lancedb_dir],
+            ):
+                self.store.switch_embedding_model(
+                    embedding_model=new_emb_model,
+                    embedding_dimensions=new_emb_dim,
+                    cache=cache,
+                )
         return saved_path
+
+    def switch_embedding_model(
+        self,
+        model: str,
+        dimensions: int | None = None,
+        *,
+        persist_env: bool = True,
+        env_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Safely switch Stage-2 embedding model: update store_meta.json and clear vector cache."""
+        clean_model = model.strip()
+        if not clean_model:
+            raise ValueError("Embedding model name must not be empty.")
+        resolved_dim = infer_embedding_dimensions(clean_model, explicit_dim=dimensions)
+        if persist_env:
+            save_api_settings(
+                {
+                    "EMBEDDING_MODEL": clean_model,
+                    "EMBEDDING_DIMENSIONS": str(resolved_dim),
+                },
+                env_path=env_path,
+            )
+        refreshed = SystemConfig.from_env()
+        self.config = SystemConfig(
+            runtime_root=self.config.runtime_root,
+            external_store_root=self.config.external_store_root,
+            max_cpu_threads=self.config.max_cpu_threads,
+            single_call_budget_usd=refreshed.single_call_budget_usd,
+            daily_budget_usd=refreshed.daily_budget_usd,
+            max_fix_loops=refreshed.max_fix_loops,
+            max_retrieval_hops=refreshed.max_retrieval_hops,
+            models=refreshed.models,
+        )
+        cache = EmbeddingCache(self.config.embedding_cache_path)
+        with self.permissions.writable_scope(
+            f"switch embedding model to {clean_model} ({resolved_dim}d)",
+            target_paths=[self.config.lancedb_dir],
+        ):
+            return self.store.switch_embedding_model(
+                embedding_model=clean_model,
+                embedding_dimensions=resolved_dim,
+                cache=cache,
+            )
 
     def fetch_provider_models(self, base_url: str, api_key: str = "") -> list[str]:
         return fetch_remote_models(base_url=base_url, api_key=api_key)
@@ -915,6 +996,7 @@ class DesktopController:
                 base_url=ep.base_url,
                 model=ep.model,
                 ledger=self.ledger,
+                reasoning_effort=resolve_reasoning_effort("discover", ep.base_url),
             )
             plan = planner.plan_queries(topic=topic.strip())
             if plan.queries:
@@ -1382,6 +1464,293 @@ class DesktopController:
             "failed": audit_res["failed"],
         }
 
+    def batch_extract_and_audit_papers(
+        self,
+        paper_ids: list[str] | None = None,
+        *,
+        max_claims: int = 8,
+        auto_apply: bool = True,
+        skip_extracted: bool = True,
+        max_workers: int = 2,
+        max_retries: int = 1,
+        retry_delay_sec: float = 2.0,
+        extractor: ClaimExtractorProtocol | None = None,
+        auditor: ClaimAuditorProtocol | None = None,
+        progress_cb: Callable[[int, int, str, dict[str, Any] | None], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Batch full-paper extract + heterogeneous AI audit with concurrency & retry."""
+        queued_pids = {i.claim.paper_id for i in self.review_queue.list_all()}
+        indexed_pids = {c.paper_id for c in self.store.list_claims()}
+        extracted_pids = queued_pids | indexed_pids
+
+        if paper_ids is not None:
+            raw_ids = [p.strip() for p in paper_ids if p.strip()]
+        else:
+            cards = self.list_paper_cards()
+            valid_cards = [c for c in cards if not c.get("is_empty_stub")]
+            valid_cards.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
+            raw_ids = [str(c["paper_id"]) for c in valid_cards]
+
+        targets: list[str] = []
+        skipped = 0
+        for pid in raw_ids:
+            if skip_extracted and pid in extracted_pids:
+                skipped += 1
+                continue
+            targets.append(pid)
+
+        total_targets = len(targets)
+        if total_targets == 0:
+            return {
+                "total_targets": 0,
+                "processed": 0,
+                "skipped": skipped,
+                "retried_papers": 0,
+                "approved": [],
+                "rejected": [],
+                "needs_human": [],
+                "failed": {},
+                "budget_stopped": False,
+                "cancelled": False,
+            }
+
+        budget_flag = threading.Event()
+        approved_all: list[str] = []
+        rejected_all: list[str] = []
+        needs_human_all: list[str] = []
+        failed: dict[str, str] = {}
+        processed = 0
+        retried_papers = 0
+        cancelled = False
+
+        def _run_one_paper(
+            pid: str,
+        ) -> tuple[str, dict[str, Any] | None, str | None, bool, bool, int]:
+            if (cancel_event is not None and cancel_event.is_set()) or budget_flag.is_set():
+                return pid, None, None, True, False, 0
+
+            attempts_made = 0
+            last_err = ""
+            for attempt in range(max(0, int(max_retries)) + 1):
+                if (cancel_event is not None and cancel_event.is_set()) or budget_flag.is_set():
+                    return pid, None, None, True, False, attempts_made
+                attempts_made = attempt
+                try:
+                    # Run full-paper extract + audit; serialize local queue/store mutations via lock
+                    active_ext = extractor
+                    if active_ext is None:
+                        ep = resolve_llm_endpoint("extract", self.config)
+                        if not ep.api_key:
+                            raise RuntimeError(
+                                "EXTRACT_API_KEY / DEEPSEEK_API_KEY is not set in environment."
+                            )
+                        active_ext = DeepSeekClaimExtractor(
+                            api_key=ep.api_key,
+                            base_url=ep.base_url,
+                            model=ep.model,
+                            ledger=self.ledger,
+                            reasoning_effort=resolve_reasoning_effort("extract", ep.base_url),
+                        )
+
+                    bundle_dir = self.config.sources_dir / pid
+                    md_path = bundle_dir / "paper.md"
+                    if not md_path.exists():
+                        raise FileNotFoundError(f"paper.md not found for {pid}")
+                    markdown = md_path.read_text(encoding="utf-8")
+                    meta_path = bundle_dir / "meta.json"
+                    title = pid
+                    source_priority = 1
+                    if meta_path.exists():
+                        with contextlib.suppress(OSError, ValueError):
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                            title = str(meta.get("title") or pid)
+                            source_priority = max(
+                                1, min(5, int(meta.get("source_priority", 1) or 1))
+                            )
+
+                    # LLM call 1 (lock-free concurrent)
+                    extracted_claims = active_ext.extract_claims(
+                        paper_id=pid,
+                        title=title,
+                        markdown=markdown,
+                        anchors=[],
+                        source_priority=source_priority,
+                        max_claims=max_claims,
+                    )
+                    queued_items: list[ReviewItem] = []
+                    with self._write_lock:
+                        for claim in extracted_claims:
+                            outcome = self.validator.validate_against_paper(claim, markdown)
+                            if outcome.accepted:
+                                queued_items.append(self.review_queue.enqueue(claim, outcome))
+
+                    if not queued_items:
+                        res_empty: dict[str, Any] = {
+                            "paper_id": pid,
+                            "extracted": len(extracted_claims),
+                            "audited": 0,
+                            "approved": [],
+                            "rejected": [],
+                            "needs_human": [],
+                            "failed": {},
+                        }
+                        return pid, res_empty, None, False, False, attempts_made
+
+                    # LLM call 2 (lock-free concurrent)
+                    active_aud = auditor
+                    if active_aud is None:
+                        rev_ep = resolve_llm_endpoint("review", self.config)
+                        if not rev_ep.api_key:
+                            raise RuntimeError(
+                                "REVIEW_API_KEY / DEEPSEEK_API_KEY is not set in environment."
+                            )
+                        active_aud = DeepSeekClaimAuditor(
+                            api_key=rev_ep.api_key,
+                            base_url=rev_ep.base_url,
+                            model=rev_ep.model,
+                            ledger=self.ledger,
+                            reasoning_effort=resolve_reasoning_effort("review", rev_ep.base_url),
+                        )
+
+                    use_batch = (
+                        type(active_aud).audit_paper_batch
+                        is not ClaimAuditorProtocol.audit_paper_batch
+                    )
+                    if use_batch:
+                        dec_map = active_aud.audit_paper_batch(queued_items, markdown)
+                    else:
+                        dec_map = {it.claim.claim_id: active_aud.audit(it) for it in queued_items}
+
+                    # Commit decisions + LanceDB upsert under write lock
+                    p_approved: list[str] = []
+                    p_rejected: list[str] = []
+                    p_human: list[str] = []
+                    p_failed: dict[str, str] = {}
+                    to_upsert: list[ClaimRecord] = []
+                    with self._write_lock:
+                        for it in queued_items:
+                            cid = it.claim.claim_id
+                            dec = dec_map.get(cid)
+                            if dec is None:
+                                p_failed[cid] = "AI 批量返回中缺少该条结论的判定"
+                                continue
+                            self.review_queue.annotate_ai_audit(cid, dec.verdict, dec.reason)
+                            if auto_apply and dec.verdict == "approve":
+                                updated = self.review_queue.approve(
+                                    cid, reviewer_note=f"AI 二审过审: {dec.reason}"
+                                )
+                                to_upsert.append(updated.claim)
+                                p_approved.append(cid)
+                            elif auto_apply and dec.verdict == "reject":
+                                self.review_queue.reject(cid)
+                                p_rejected.append(cid)
+                            elif dec.verdict == "needs_human":
+                                p_human.append(cid)
+                        if to_upsert:
+                            with self.permissions.writable_scope(
+                                f"batch ai audit approve {pid} ({len(to_upsert)} claims)",
+                                target_paths=[self.config.lancedb_dir],
+                            ):
+                                self.store.upsert_claims(to_upsert)
+
+                    res_ok: dict[str, Any] = {
+                        "paper_id": pid,
+                        "extracted": len(extracted_claims),
+                        "audited": len(queued_items) - len(p_failed),
+                        "approved": p_approved,
+                        "rejected": p_rejected,
+                        "needs_human": p_human,
+                        "failed": p_failed,
+                    }
+                    return pid, res_ok, None, False, False, attempts_made
+                except BudgetExceededError as exc:
+                    budget_flag.set()
+                    return pid, None, str(exc), False, True, attempts_made
+                except TaskCancelledError:
+                    return pid, None, None, True, False, attempts_made
+                except Exception as exc:
+                    last_err = str(exc)
+                    if attempt < max_retries and retry_delay_sec > 0:
+                        time.sleep(retry_delay_sec * (attempt + 1))
+
+            return pid, None, last_err, False, False, attempts_made
+
+        workers = max(1, int(max_workers))
+        done_count = 0
+        if workers == 1 or total_targets <= 1:
+            for pid in targets:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                if budget_flag.is_set():
+                    break
+                r_pid, res_p, err, was_canc, hit_budget, retries = _run_one_paper(pid)
+                if was_canc:
+                    cancelled = True
+                    break
+                if hit_budget:
+                    if err:
+                        failed[r_pid] = err
+                    break
+                done_count += 1
+                if retries > 0:
+                    retried_papers += 1
+                if err is not None:
+                    failed[r_pid] = err
+                elif res_p is not None:
+                    processed += 1
+                    approved_all.extend(res_p["approved"])
+                    rejected_all.extend(res_p["rejected"])
+                    needs_human_all.extend(res_p["needs_human"])
+                if progress_cb is not None:
+                    progress_cb(done_count, total_targets, r_pid, res_p)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_run_one_paper, pid) for pid in targets]
+                for fut in as_completed(futures):
+                    if fut.cancelled():
+                        continue
+                    r_pid, res_p, err, was_canc, hit_budget, retries = fut.result()
+                    if was_canc:
+                        cancelled = True
+                        continue
+                    if hit_budget:
+                        if err:
+                            failed[r_pid] = err
+                        for rem in futures:
+                            rem.cancel()
+                        continue
+                    done_count += 1
+                    if retries > 0:
+                        retried_papers += 1
+                    if err is not None:
+                        failed[r_pid] = err
+                    elif res_p is not None:
+                        processed += 1
+                        approved_all.extend(res_p["approved"])
+                        rejected_all.extend(res_p["rejected"])
+                        needs_human_all.extend(res_p["needs_human"])
+                    if progress_cb is not None:
+                        progress_cb(done_count, total_targets, r_pid, res_p)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        for rem in futures:
+                            rem.cancel()
+
+        return {
+            "total_targets": total_targets,
+            "processed": processed,
+            "skipped": skipped,
+            "retried_papers": retried_papers,
+            "approved": approved_all,
+            "rejected": rejected_all,
+            "needs_human": needs_human_all,
+            "failed": failed,
+            "budget_stopped": budget_flag.is_set(),
+            "cancelled": cancelled,
+        }
+
     def list_review_queue(self) -> list[ReviewItem]:
         return self.review_queue.list_all()
 
@@ -1839,6 +2208,7 @@ class DesktopController:
                 base_url=ep.base_url,
                 model=ep.model,
                 ledger=self.ledger,
+                reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
             )
             hops = max_hops if max_hops is not None else self.config.max_retrieval_hops
             retriever = MultiHopRetriever(
@@ -1965,14 +2335,17 @@ class DesktopController:
         limit: int = 10,
         paper_id: str | None = None,
     ) -> MultiHopResult:
-        api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("DEEPSEEK_API_KEY is not set in .env or environment variables.")
+        ep = resolve_llm_endpoint("multihop", self.config)
+        if not ep.api_key:
+            raise RuntimeError(
+                "MULTIHOP_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment variables."
+            )
         judge = DeepSeekBatchJudge(
-            api_key=api_key,
-            base_url=self.config.models.tier1_base_url,
-            model=self.config.models.tier1_model,
+            api_key=ep.api_key,
+            base_url=ep.base_url,
+            model=ep.model,
             ledger=self.ledger,
+            reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
         )
         retriever = MultiHopRetriever(
             store=self.store,

@@ -50,6 +50,31 @@ def resolve_reasoning_effort(role: str, base_url: str = "") -> str:
     return ""
 
 
+KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
+    "text-embedding-3-small": 1536,
+    "text-embedding-3-large": 3072,
+    "text-embedding-ada-002": 1536,
+    "qwen3-embedding-8b": 4096,
+    "qwen3-embedding-4b": 2560,
+    "qwen3-embedding-0.6b": 1024,
+    "bge-m3": 1024,
+    "nomic-embed-text": 768,
+}
+
+
+def infer_embedding_dimensions(model: str, explicit_dim: int | None = None) -> int:
+    """Resolve embedding vector dimensions from explicit override or known model catalog."""
+    if explicit_dim is not None and explicit_dim > 0:
+        return int(explicit_dim)
+    clean = model.strip().lower()
+    if clean in KNOWN_EMBEDDING_DIMENSIONS:
+        return KNOWN_EMBEDDING_DIMENSIONS[clean]
+    for name, dim in KNOWN_EMBEDDING_DIMENSIONS.items():
+        if name in clean:
+            return dim
+    return 1536
+
+
 def default_auto_approve_clean() -> bool:
     """Return whether hard-validated clean claims should auto-approve into LanceDB."""
     raw = os.environ.get("AUTO_APPROVE_CLEAN_CLAIMS", "true").strip().lower()
@@ -84,6 +109,7 @@ API_SETTING_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "EMBEDDING_MODEL",
+    "EMBEDDING_DIMENSIONS",
     "REASONING_EFFORT",
     "TIER3_REASONING_EFFORT",
     "AUTO_APPROVE_CLEAN_CLAIMS",
@@ -370,6 +396,7 @@ def read_api_settings(env_path: Path | None = None) -> dict[str, str]:
         "OPENAI_API_KEY": "",
         "OPENAI_BASE_URL": "",
         "EMBEDDING_MODEL": "text-embedding-3-small",
+        "EMBEDDING_DIMENSIONS": "",
         "REASONING_EFFORT": "low",
         "TIER3_REASONING_EFFORT": "high",
         "AUTO_APPROVE_CLEAN_CLAIMS": "true",
@@ -475,6 +502,9 @@ class SystemConfig:
                 str(Path(os.environ.get("DATA_ROOT", str(default_base / "external_store"))).parent),
             )
         )
+        emb_model = os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small").strip()
+        raw_emb_dim = os.environ.get("EMBEDDING_DIMENSIONS", "").strip()
+        explicit_dim = int(raw_emb_dim) if raw_emb_dim.isdigit() and int(raw_emb_dim) > 0 else None
         return cls(
             runtime_root=runtime_root,
             external_store_root=ext_root,
@@ -490,8 +520,10 @@ class SystemConfig:
                 tier2_base_url=os.environ.get("TIER2_BASE_URL", "https://api.deepseek.com/v1"),
                 tier3_model=os.environ.get("TIER3_MODEL", "deepseek-reasoner"),
                 tier3_base_url=os.environ.get("TIER3_BASE_URL", "https://api.deepseek.com/v1"),
-                embedding_model=os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small"),
-                embedding_dimensions=int(os.environ.get("EMBEDDING_DIMENSIONS", "1536")),
+                embedding_model=emb_model or "text-embedding-3-small",
+                embedding_dimensions=infer_embedding_dimensions(
+                    emb_model or "text-embedding-3-small", explicit_dim=explicit_dim
+                ),
             ),
         )
 

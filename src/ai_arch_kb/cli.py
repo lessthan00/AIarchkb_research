@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Annotated
 
@@ -11,7 +10,12 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from ai_arch_kb.config import SystemConfig, apply_cpu_thread_guardrails
+from ai_arch_kb.config import (
+    SystemConfig,
+    apply_cpu_thread_guardrails,
+    resolve_llm_endpoint,
+    resolve_reasoning_effort,
+)
 from ai_arch_kb.health import clean_boilerplate_snapshots, run_kb_health_check
 from ai_arch_kb.ingest.arxiv_discovery import DeepSeekArxivQueryPlanner, discover_arxiv_papers
 from ai_arch_kb.ingest.arxiv_fetcher import (
@@ -254,15 +258,18 @@ def cmd_discover_arxiv(
     tags: list[str] = []
 
     if ai:
-        api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-        if not api_key:
-            console.print("[red]DEEPSEEK_API_KEY is required for --ai query expansion.[/red]")
+        ep = resolve_llm_endpoint("discover", cfg)
+        if not ep.api_key:
+            console.print(
+                "[red]DISCOVER_API_KEY / DEEPSEEK_API_KEY is required for --ai expansion.[/red]"
+            )
             raise typer.Exit(code=1)
         planner = DeepSeekArxivQueryPlanner(
-            api_key=api_key,
-            base_url=cfg.models.tier1_base_url,
-            model=cfg.models.tier1_model,
+            api_key=ep.api_key,
+            base_url=ep.base_url,
+            model=ep.model,
             ledger=ledger,
+            reasoning_effort=resolve_reasoning_effort("discover", ep.base_url),
         )
         plan = planner.plan_queries(topic)
         queries = plan.queries or [topic]
@@ -403,31 +410,45 @@ def cmd_validate_claims(
 def cmd_extract_claims(
     paper_id: Annotated[str, typer.Argument(help="Archived paper_id in readonly_chassis/sources")],
     max_claims: Annotated[int, typer.Option("--max-claims", help="Max claims to extract")] = 8,
+    full_paper: Annotated[
+        bool,
+        typer.Option(
+            "--full-paper/--anchors-only",
+            help="Extract from full paper.md (default, matches Desktop) or legacy anchors.json",
+        ),
+    ] = True,
 ) -> None:
-    """Auto-extract candidate ClaimRecords via Tier-1 deepseek-chat, validate, and enqueue."""
+    """Auto-extract candidate ClaimRecords via configured extract model, validate, and enqueue."""
     cfg, _perm, _store, ledger = _ctx()
     bundle_dir = cfg.sources_dir / paper_id
     if not bundle_dir.exists():
         console.print(f"[red]Archived paper bundle not found: {paper_id}[/red]")
         raise typer.Exit(code=1)
 
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        console.print("[red]DEEPSEEK_API_KEY is required for extract-claims.[/red]")
+    ep = resolve_llm_endpoint("extract", cfg)
+    if not ep.api_key:
+        console.print(
+            "[red]EXTRACT_API_KEY / DEEPSEEK_API_KEY is required for extract-claims.[/red]"
+        )
         raise typer.Exit(code=1)
 
     extractor = DeepSeekClaimExtractor(
-        api_key=api_key,
-        base_url=cfg.models.tier1_base_url,
-        model=cfg.models.tier1_model,
+        api_key=ep.api_key,
+        base_url=ep.base_url,
+        model=ep.model,
         ledger=ledger,
+        reasoning_effort=resolve_reasoning_effort("extract", ep.base_url),
     )
     pipeline = ClaimExtractionPipeline(
         extractor=extractor,
         validator=ClaimValidator(),
         review_queue=ReviewQueue(cfg.review_queue_path),
     )
-    report = pipeline.extract_from_bundle(bundle_dir=bundle_dir, max_claims=max_claims)
+    report = pipeline.extract_from_bundle(
+        bundle_dir=bundle_dir,
+        max_claims=max_claims,
+        full_paper_mode=full_paper,
+    )
     console.print(
         f"[green]Extraction complete for {paper_id}:[/green] "
         f"Queued for review: {len(report.queued_items)} | "
@@ -511,15 +532,18 @@ def cmd_search(
     """Search the read-only LanceDB knowledge base (Stage-1 BM25 or SAG2 multi-hop)."""
     cfg, _perm, store, ledger = _ctx()
     if multihop:
-        api_key = os.environ.get("DEEPSEEK_API_KEY", "")
-        if not api_key:
-            console.print("[red]DEEPSEEK_API_KEY is required for --multihop mode.[/red]")
+        ep = resolve_llm_endpoint("multihop", cfg)
+        if not ep.api_key:
+            console.print(
+                "[red]MULTIHOP_API_KEY / DEEPSEEK_API_KEY is required for --multihop mode.[/red]"
+            )
             raise typer.Exit(code=1)
         judge = DeepSeekBatchJudge(
-            api_key=api_key,
-            base_url=cfg.models.tier1_base_url,
-            model=cfg.models.tier1_model,
+            api_key=ep.api_key,
+            base_url=ep.base_url,
+            model=ep.model,
             ledger=ledger,
+            reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
         )
         retriever = MultiHopRetriever(
             store=store,
@@ -562,15 +586,18 @@ def cmd_challenge(
     """Retrieve evidence and run Tier-3 mandatory adversarial challenge, saving report to disk."""
     cfg, _perm, store, ledger = _ctx()
     if multihop:
-        t1_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-        if not t1_key:
-            console.print("[red]DEEPSEEK_API_KEY is required for --multihop retrieval.[/red]")
+        mh_ep = resolve_llm_endpoint("multihop", cfg)
+        if not mh_ep.api_key:
+            console.print(
+                "[red]MULTIHOP_API_KEY / DEEPSEEK_API_KEY is required for --multihop.[/red]"
+            )
             raise typer.Exit(code=1)
         judge = DeepSeekBatchJudge(
-            api_key=t1_key,
-            base_url=cfg.models.tier1_base_url,
-            model=cfg.models.tier1_model,
+            api_key=mh_ep.api_key,
+            base_url=mh_ep.base_url,
+            model=mh_ep.model,
             ledger=ledger,
+            reasoning_effort=resolve_reasoning_effort("multihop", mh_ep.base_url),
         )
         retriever = MultiHopRetriever(
             store=store,
@@ -586,19 +613,17 @@ def cmd_challenge(
         console.print("[yellow]No evidence retrieved; cannot run adversarial challenge.[/yellow]")
         raise typer.Exit(code=1)
 
-    t3_key = (
-        os.environ.get("TIER3_API_KEY", "").strip()
-        or os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    )
-    if not t3_key:
+    t3_ep = resolve_llm_endpoint("tier3", cfg)
+    if not t3_ep.api_key:
         console.print("[red]TIER3_API_KEY or DEEPSEEK_API_KEY is required for challenge.[/red]")
         raise typer.Exit(code=1)
 
     tier3_client = DeepSeekChallengerClient(
-        api_key=t3_key,
-        base_url=cfg.models.tier3_base_url,
-        model=cfg.models.tier3_model,
+        api_key=t3_ep.api_key,
+        base_url=t3_ep.base_url,
+        model=t3_ep.model,
         ledger=ledger,
+        reasoning_effort=resolve_reasoning_effort("tier3", t3_ep.base_url),
     )
     challenger = DirectionChallenger(llm_callable=tier3_client)
     report = challenger.evaluate(research_direction=direction, evidence=evidence)
@@ -798,11 +823,22 @@ def cmd_health(
 
 
 @app.command("ledger")
-def cmd_ledger() -> None:
-    """Print today's API cost & token ledger snapshot."""
+def cmd_ledger(
+    breakdown: Annotated[
+        bool,
+        typer.Option("--breakdown", help="Include per-stage and per-model cost/token breakdown"),
+    ] = False,
+    scope: Annotated[
+        str, typer.Option("--scope", help="today | all (used with --breakdown)")
+    ] = "today",
+) -> None:
+    """Print today's API cost & token ledger snapshot (and optional stage/model breakdown)."""
     _cfg, _perm, _store, ledger = _ctx()
-    snap = ledger.get_snapshot()
-    console.print_json(json.dumps(snap))
+    if breakdown:
+        console.print_json(json.dumps(ledger.get_breakdown_summary(scope=scope)))
+    else:
+        snap = ledger.get_snapshot()
+        console.print_json(json.dumps(snap))
 
 
 @app.command("desktop")

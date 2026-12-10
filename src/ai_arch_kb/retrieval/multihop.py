@@ -51,11 +51,13 @@ class DeepSeekBatchJudge(BatchJudgeProtocol):
         ledger: BudgetLedger | None = None,
         estimated_cost_usd: float = 0.01,
         client: Any | None = None,
+        reasoning_effort: str = "",
     ) -> None:
         validate_tier1_model(model)
         self.model = model
         self.ledger = ledger
         self.estimated_cost_usd = estimated_cost_usd
+        self.reasoning_effort = reasoning_effort.strip().lower()
         self.client: Any = (
             client
             if client is not None
@@ -96,15 +98,18 @@ class DeepSeekBatchJudge(BatchJudgeProtocol):
             )
 
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
+            kwargs: dict[str, Any] = {
+                "model": self.model,
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                response_format={"type": "json_object"},
-                temperature=0.0,
-            )
+                "response_format": {"type": "json_object"},
+                "temperature": 0.0,
+            }
+            if self.reasoning_effort:
+                kwargs["reasoning_effort"] = self.reasoning_effort
+            response = self.client.chat.completions.create(**kwargs)
             content = response.choices[0].message.content or "{}"
             judgment = HopJudgment.model_validate_json(_strip_json_fence(content))
 

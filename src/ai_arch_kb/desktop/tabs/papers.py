@@ -703,72 +703,57 @@ def build_papers_tab(ctx: UIContext) -> None:
             async def _task() -> None:
                 cancel_ev = _begin_batch_cancel()
                 try:
-                    queued_pids = {i.claim.paper_id for i in controller.list_review_queue()}
-                    indexed_pids = {c.paper_id for c in controller.store.list_claims()}
-                    extracted_pids = queued_pids | indexed_pids
-                    cards = controller.list_paper_cards()
-                    candidates = [
-                        c
-                        for c in cards
-                        if not c.get("is_empty_stub") and str(c["paper_id"]) not in extracted_pids
-                    ]
-                    candidates.sort(key=lambda c: (int(c["source_priority"]), str(c["paper_id"])))
-                    target_pids = [str(c["paper_id"]) for c in candidates]
-                    if not target_pids:
+                    ext_m, rev_m = controller.get_extract_review_models()
+                    batch_progress_label.text = (
+                        f"正在启动 2 并发全文双模型流水线（{ext_m} 抽取 → {rev_m} 二审入库，"
+                        "自动跳过已入库论文，瞬时失败自动重试 1 次）..."
+                    )
+
+                    def _on_prog(
+                        done: int,
+                        total: int,
+                        pid: str,
+                        _res_p: dict[str, Any] | None,
+                    ) -> None:
+                        batch_progress_label.text = (
+                            f"全文双模型流水线进度 {done} / {total}（刚完成 {pid}）..."
+                        )
+
+                    res = await run.io_bound(
+                        lambda: controller.batch_extract_and_audit_papers(
+                            max_claims=8,
+                            auto_apply=True,
+                            skip_extracted=True,
+                            max_workers=2,
+                            max_retries=1,
+                            retry_delay_sec=2.0,
+                            progress_cb=_on_prog,
+                            cancel_event=cancel_ev,
+                        )
+                    )
+                    if res["total_targets"] == 0:
                         ui.notify("所有有效论文均已完成抽取。", type="info")
                         return
 
-                    processed = 0
-                    approved_total = 0
-                    rejected_total = 0
-                    human_total = 0
-                    failed: dict[str, str] = {}
-                    budget_stopped = False
-                    user_cancelled = False
-                    ext_m, rev_m = controller.get_extract_review_models()
-                    for idx, pid in enumerate(target_pids, start=1):
-                        if cancel_ev.is_set():
-                            user_cancelled = True
-                            break
-                        batch_progress_label.text = (
-                            f"全文双模型流水线 {idx} / {len(target_pids)}（{pid}）："
-                            f"{ext_m} 抽取 → {rev_m} 对照 paper.md 二审入库..."
-                        )
-                        try:
-                            res = await run.io_bound(
-                                controller.extract_and_audit_paper,
-                                pid,
-                                8,
-                                True,
-                            )
-                            processed += 1
-                            approved_total += len(res["approved"])
-                            rejected_total += len(res["rejected"])
-                            human_total += len(res["needs_human"])
-                            ctx.emit("review", "header")
-                        except BudgetExceededError as exc:
-                            budget_stopped = True
-                            ui.notify(f"触发预算熔断，已停止继续处理: {exc}", type="warning")
-                            break
-                        except Exception as exc:
-                            failed[pid] = str(exc)
-
                     suffix = (
                         "（已手动中止）"
-                        if user_cancelled
-                        else ("（触发预算上限已暂停）" if budget_stopped else "")
+                        if res["cancelled"]
+                        else ("（触发预算上限已暂停）" if res["budget_stopped"] else "")
                     )
                     msg = (
-                        f"一键抽取+AI二审完成{suffix}：处理 {processed} / {len(target_pids)} 篇 | "
-                        f"自动入库 {approved_total} 条 | 驳回 {rejected_total} 条 | "
-                        f"待人工 {human_total} 条 | 失败 {len(failed)} 篇"
+                        f"一键抽取+AI二审完成{suffix}：处理 {res['processed']} / "
+                        f"{res['total_targets']} 篇（跳过已处理 {res['skipped']} 篇，"
+                        f"重试恢复 {res['retried_papers']} 篇） | "
+                        f"自动入库 {len(res['approved'])} 条 | "
+                        f"驳回 {len(res['rejected'])} 条 | "
+                        f"待人工 {len(res['needs_human'])} 条 | 失败 {len(res['failed'])} 篇"
                     )
                     batch_progress_label.text = msg
                     ctx.emit("review", "header", "overview")
                     ui.notify(
                         msg,
                         type="positive"
-                        if not failed and not budget_stopped and not user_cancelled
+                        if not res["failed"] and not res["budget_stopped"] and not res["cancelled"]
                         else "warning",
                     )
                 finally:
