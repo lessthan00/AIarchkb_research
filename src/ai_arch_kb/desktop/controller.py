@@ -18,10 +18,12 @@ from ai_arch_kb.config import (
     SystemConfig,
     apply_cpu_thread_guardrails,
     build_provider_preset_settings,
+    default_auto_approve_clean,
     fetch_remote_models,
     probe_llm_endpoint,
     read_api_settings,
     resolve_llm_endpoint,
+    resolve_reasoning_effort,
     save_api_settings,
 )
 from ai_arch_kb.health import (
@@ -1287,8 +1289,10 @@ class DesktopController:
         paper_id: str,
         max_claims: int = 8,
         extractor: ClaimExtractorProtocol | None = None,
+        auto_approve_clean: bool = False,
     ) -> ExtractionReport:
-        bundle_dir = self.config.sources_dir / paper_id.strip()
+        clean_id = paper_id.strip()
+        bundle_dir = self.config.sources_dir / clean_id
         if not bundle_dir.exists():
             raise FileNotFoundError(f"Source bundle not found for paper_id={paper_id}")
 
@@ -1304,6 +1308,7 @@ class DesktopController:
                 base_url=ep.base_url,
                 model=ep.model,
                 ledger=self.ledger,
+                reasoning_effort=resolve_reasoning_effort("extract", ep.base_url),
             )
 
         pipeline = ClaimExtractionPipeline(
@@ -1311,7 +1316,13 @@ class DesktopController:
             validator=self.validator,
             review_queue=self.review_queue,
         )
-        return pipeline.extract_from_bundle(bundle_dir=bundle_dir, max_claims=max_claims)
+        report = pipeline.extract_from_bundle(bundle_dir=bundle_dir, max_claims=max_claims)
+        if auto_approve_clean:
+            self.approve_clean_claims(
+                paper_id=clean_id,
+                reviewer_note="Auto-approved (hard validation clean)",
+            )
+        return report
 
     def list_review_queue(self) -> list[ReviewItem]:
         return self.review_queue.list_all()
@@ -1363,8 +1374,10 @@ class DesktopController:
         limit: int = 0,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        max_workers: int = 4,
+        skip_audited: bool = True,
     ) -> dict[str, Any]:
-        """Run independent AI cross-audit on pending review queue items."""
+        """Run independent AI cross-audit on pending review queue items (concurrent + resumable)."""
         active_auditor = auditor
         if active_auditor is None:
             ep = resolve_llm_endpoint("review", self.config)
@@ -1377,6 +1390,7 @@ class DesktopController:
                 base_url=ep.base_url,
                 model=ep.model,
                 ledger=self.ledger,
+                reasoning_effort=resolve_reasoning_effort("review", ep.base_url),
             )
 
         pid_filter = paper_id.strip() if paper_id and paper_id.strip() else None
@@ -1391,6 +1405,11 @@ class DesktopController:
             )
             if only_conflicts and not has_conflict:
                 continue
+            if skip_audited:
+                if not auto_apply and item.ai_verdict:
+                    continue
+                if auto_apply and item.ai_verdict == "needs_human":
+                    continue
             candidates.append(item)
 
         if limit > 0:
@@ -1404,16 +1423,14 @@ class DesktopController:
         to_upsert: list[ClaimRecord] = []
         cancelled = False
         total_candidates = len(candidates)
+        queue_lock = threading.Lock()
 
-        for idx, item in enumerate(candidates, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
-            cid = item.claim.claim_id
-            if progress_cb is not None:
-                progress_cb(idx, total_candidates, cid)
-            try:
-                decision = active_auditor.audit(item)
+        def _apply_decision(
+            cid: str,
+            decision: Any,
+        ) -> None:
+            nonlocal audited
+            with queue_lock:
                 audited += 1
                 self.review_queue.annotate_ai_audit(cid, decision.verdict, decision.reason)
                 if auto_apply and decision.verdict == "approve":
@@ -1427,8 +1444,56 @@ class DesktopController:
                     rejected_ids.append(cid)
                 elif decision.verdict == "needs_human":
                     needs_human_ids.append(cid)
+
+        def _audit_one(item: ReviewItem) -> tuple[str, Any | None, str | None, bool]:
+            cid = item.claim.claim_id
+            if cancel_event is not None and cancel_event.is_set():
+                return cid, None, None, True
+            try:
+                dec = active_auditor.audit(item)
+                return cid, dec, None, False
             except Exception as exc:
-                failed[cid] = str(exc)
+                return cid, None, str(exc), False
+
+        workers = max(1, int(max_workers))
+        if workers == 1 or total_candidates <= 1 or cancel_event is not None and workers == 1:
+            for idx, item in enumerate(candidates, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                cid = item.claim.claim_id
+                if progress_cb is not None:
+                    progress_cb(idx, total_candidates, cid)
+                _, dec, err, was_cancelled = _audit_one(item)
+                if was_cancelled:
+                    cancelled = True
+                    break
+                if err is not None:
+                    failed[cid] = err
+                elif dec is not None:
+                    _apply_decision(cid, dec)
+        else:
+            done_idx = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_audit_one, item) for item in candidates]
+                for fut in as_completed(futures):
+                    if fut.cancelled():
+                        continue
+                    cid, dec, err, was_cancelled = fut.result()
+                    if was_cancelled:
+                        cancelled = True
+                        continue
+                    done_idx += 1
+                    if err is not None:
+                        failed[cid] = err
+                    elif dec is not None:
+                        _apply_decision(cid, dec)
+                    if progress_cb is not None:
+                        progress_cb(done_idx, total_candidates, cid)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        for rem in futures:
+                            rem.cancel()
 
         if to_upsert:
             with self.permissions.writable_scope(
@@ -1455,6 +1520,7 @@ class DesktopController:
         extractor: ClaimExtractorProtocol | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        auto_approve_clean: bool | None = None,
     ) -> dict[str, Any]:
         """Batch-extract candidate ClaimRecords across archived papers with error isolation."""
         existing_pids = {i.claim.paper_id for i in self.review_queue.list_all()}
@@ -1474,6 +1540,9 @@ class DesktopController:
         failed: dict[str, str] = {}
         processed = 0
         cancelled = False
+        should_auto_approve = (
+            auto_approve_clean if auto_approve_clean is not None else default_auto_approve_clean()
+        )
         total_selected = len(selected)
         for idx, pid in enumerate(selected, start=1):
             if cancel_event is not None and cancel_event.is_set():
@@ -1486,6 +1555,7 @@ class DesktopController:
                     paper_id=pid,
                     max_claims=max_claims_per_paper,
                     extractor=extractor,
+                    auto_approve_clean=should_auto_approve,
                 )
                 processed += 1
                 queued_total += len(rep.queued_items)
@@ -1714,6 +1784,7 @@ class DesktopController:
                 base_url=ep.base_url,
                 model=ep.model,
                 ledger=self.ledger,
+                reasoning_effort=resolve_reasoning_effort("tier3", ep.base_url),
             )
             active_challenger = DirectionChallenger(llm_callable=tier3_client)
 
@@ -1820,6 +1891,7 @@ class DesktopController:
                 base_url=ep.base_url,
                 model=ep.model,
                 ledger=self.ledger,
+                reasoning_effort=resolve_reasoning_effort("tier3", ep.base_url),
             )
         code = active_gen.generate(
             exp_id=clean_id,

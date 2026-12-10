@@ -37,10 +37,12 @@ class DeepSeekClaimAuditor(ClaimAuditorProtocol):
         ledger: BudgetLedger | None = None,
         estimated_cost_usd: float = 0.004,
         client: Any | None = None,
+        reasoning_effort: str = "",
     ) -> None:
         self.model = model
         self.ledger = ledger
         self.estimated_cost_usd = estimated_cost_usd
+        self.reasoning_effort = reasoning_effort.strip().lower()
         self.client: Any = (
             client
             if client is not None
@@ -92,6 +94,8 @@ class DeepSeekClaimAuditor(ClaimAuditorProtocol):
             if "reasoner" not in self.model.lower() and not self.model.lower().startswith("o"):
                 kwargs["temperature"] = 0.0
                 kwargs["response_format"] = {"type": "json_object"}
+            if self.reasoning_effort:
+                kwargs["reasoning_effort"] = self.reasoning_effort
 
             resp = self.client.chat.completions.create(**kwargs)
             raw = str(resp.choices[0].message.content or "").strip()

@@ -8,6 +8,7 @@ from typing import Any
 
 from nicegui import run, ui
 
+from ai_arch_kb.config import default_auto_approve_clean
 from ai_arch_kb.desktop.controller import TaskCancelledError
 from ai_arch_kb.desktop.ui_shared import (
     UIContext,
@@ -216,7 +217,13 @@ def build_papers_tab(ctx: UIContext) -> None:
             limit_val = max(1, int(max_claims_in.value or 8))
             reader_status.text = f"正在调用一档模型抽取 {pid} 并执行锚点硬校验..."
             try:
-                rep = await run.io_bound(controller.extract_claims_for_paper, pid, limit_val)
+                rep = await run.io_bound(
+                    controller.extract_claims_for_paper,
+                    pid,
+                    limit_val,
+                    None,
+                    default_auto_approve_clean(),
+                )
                 summary = (
                     f"抽取完成：{pid} | 入审阅队列 {len(rep.queued_items)} 条 | "
                     f"重抽 {rep.retried_count} 次 | 拒绝 {len(rep.rejected_outcomes)} 条"
@@ -724,7 +731,13 @@ def build_papers_tab(ctx: UIContext) -> None:
                             f"正在抽取未抽取论文 {idx} / {len(target_pids)}（{pid}）..."
                         )
                         try:
-                            rep = await run.io_bound(controller.extract_claims_for_paper, pid, 8)
+                            rep = await run.io_bound(
+                                controller.extract_claims_for_paper,
+                                pid,
+                                8,
+                                None,
+                                default_auto_approve_clean(),
+                            )
                             processed += 1
                             queued_total += len(rep.queued_items)
                             ctx.emit("review", "header")

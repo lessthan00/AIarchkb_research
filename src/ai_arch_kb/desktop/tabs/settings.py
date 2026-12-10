@@ -205,15 +205,37 @@ def build_settings_tab(ctx: UIContext) -> None:
                 "全局默认模型 (TIER1_MODEL)",
                 value=api_cfg["TIER1_MODEL"],
             ).classes("w-52")
-        with ui.row().classes("w-full gap-3 mt-1"):
+        with ui.row().classes("w-full items-center gap-3 mt-1"):
             inputs["SINGLE_CALL_BUDGET_USD"] = ui.input(
                 "单次调用预算上限 (USD)",
                 value=api_cfg["SINGLE_CALL_BUDGET_USD"],
-            ).classes("w-48")
+            ).classes("w-44")
             inputs["DAILY_BUDGET_USD"] = ui.input(
                 "单日总预算上限 (USD)",
                 value=api_cfg["DAILY_BUDGET_USD"],
-            ).classes("w-48")
+            ).classes("w-44")
+            effort_opts = {
+                "low": "low（低思考 · 推荐，快且省）",
+                "medium": "medium（中思考）",
+                "high": "high（高思考）",
+                "max": "max（极限思考）",
+                "": "模型默认（不指定）",
+            }
+            inputs["REASONING_EFFORT"] = ui.select(
+                options=effort_opts,
+                value=api_cfg.get("REASONING_EFFORT", "low"),
+                label="高频任务思考档位（抽取/二审/多跳）",
+            ).classes("w-60")
+            inputs["TIER3_REASONING_EFFORT"] = ui.select(
+                options=effort_opts,
+                value=api_cfg.get("TIER3_REASONING_EFFORT", "high"),
+                label="三档质询/代码生成思考档位",
+            ).classes("w-56")
+            auto_clean_sw = ui.switch(
+                "无冲突结论抽取后自动入库",
+                value=api_cfg.get("AUTO_APPROVE_CLEAN_CLAIMS", "true").lower()
+                not in ("0", "false", "no", "off"),
+            )
 
         ui.separator().classes("my-3")
         ui.label(
@@ -328,6 +350,7 @@ def build_settings_tab(ctx: UIContext) -> None:
                 g_url = str(inputs["DEEPSEEK_BASE_URL"].value or "").strip()
                 g_model = str(inputs["TIER1_MODEL"].value or "").strip()
                 payload = {k: str(ctrl_in.value or "").strip() for k, ctrl_in in inputs.items()}
+                payload["AUTO_APPROVE_CLEAN_CLAIMS"] = "true" if auto_clean_sw.value else "false"
                 # Keep .env clean: store empty override when task matches global default
                 for _lbl, k_key, k_url, k_model, uses_global_all in role_rows:
                     if not uses_global_all:

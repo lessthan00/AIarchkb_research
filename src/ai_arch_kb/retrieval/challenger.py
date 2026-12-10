@@ -63,10 +63,12 @@ class DeepSeekChallengerClient:
         ledger: BudgetLedger | None = None,
         estimated_cost_usd: float = 0.05,
         client: Any | None = None,
+        reasoning_effort: str = "",
     ) -> None:
         self.model = model
         self.ledger = ledger
         self.estimated_cost_usd = estimated_cost_usd
+        self.reasoning_effort = reasoning_effort.strip().lower()
         self.client: Any = (
             client
             if client is not None
@@ -105,6 +107,8 @@ class DeepSeekChallengerClient:
             }
             if not self._is_reasoning_model():
                 kwargs["temperature"] = 0.2
+            if self.reasoning_effort:
+                kwargs["reasoning_effort"] = self.reasoning_effort
 
             response = self.client.chat.completions.create(**kwargs)
             raw_content = response.choices[0].message.content or "{}"

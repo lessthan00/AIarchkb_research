@@ -17,8 +17,9 @@ def build_review_tab(ctx: UIContext) -> None:
     controller = ctx.controller
 
     ui.label(
-        "结论入库审核闸门：一档 AI 抽取的结构化结论（ClaimRecord）会先进入此队列；"
-        "推荐流程：①「批量过审无冲突项」→ ②「AI 交叉二审」自动复核剩余冲突项 → ③ 仅人工处理存疑项。"
+        "结论入库审核闸门：无冲突结论默认抽取后自动入库（可在「API 与模型配置」切换开关）；"
+        "此队列仅集中处理数值/公式冲突项与历史待审项"
+        "（AI 二审已开启 4 并发 + 断点续审，思考档位可在配置页调节）。"
     ).classes("text-xs text-slate-400 mb-1")
 
     with ui.row().classes("w-full items-center gap-3"):
@@ -87,6 +88,8 @@ def build_review_tab(ctx: UIContext) -> None:
                     0,
                     _on_prog,
                     cancel_ev,
+                    4,
+                    True,
                 )
                 suffix = "（已手动中止）" if res.get("cancelled") else ""
                 msg = (

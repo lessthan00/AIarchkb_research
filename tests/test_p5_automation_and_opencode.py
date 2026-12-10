@@ -20,6 +20,7 @@ from ai_arch_kb.config import (
     probe_llm_endpoint,
     read_api_settings,
     resolve_llm_endpoint,
+    resolve_reasoning_effort,
     save_api_settings,
 )
 from ai_arch_kb.desktop.controller import DesktopController, TaskCancelledError
@@ -374,11 +375,13 @@ def test_batch_extract_translate_and_audit_graceful_cancel(
         auto_apply=True,
         auditor=auditor,
         cancel_event=ev_aud,
+        max_workers=1,
     )
     assert res_aud["audited"] == 1
     assert res_aud["cancelled"] is True
     assert len(res_aud["approved"]) == 1
-    assert ctrl.get_status()["indexed_claims"] == 1
+    # 1 auto-approved clean claim from step 1 + 1 AI-audited claim from step 3
+    assert ctrl.get_status()["indexed_claims"] == 2
 
 
 def test_cli_ai_audit_command_runs_and_handles_missing_key(
@@ -682,3 +685,129 @@ def test_llm_endpoint_connectivity_chat_embedding_and_errors(
     assert "inference/go/openai/v1" in str(oc_emb.base_url)
     ds_client = create_openai_client("sk-ds", "https://api.deepseek.com/v1")
     assert "x-opencode-session" not in ds_client.default_headers
+
+
+# ---------------------------------------------------------------------------
+# 7. Reasoning Effort Control, Auto-Approve Clean Claims & Concurrent AI Audit
+# ---------------------------------------------------------------------------
+
+
+def test_reasoning_effort_settings_and_auto_approve_clean_claims(
+    tmp_path: Path,
+    temp_runtime: Path,
+    temp_external_store: Path,
+    sample_html: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_file = tmp_path / ".env"
+    for k in ("REASONING_EFFORT", "TIER3_REASONING_EFFORT", "AUTO_APPROVE_CLEAN_CLAIMS"):
+        monkeypatch.delenv(k, raising=False)
+
+    save_api_settings(
+        {
+            "REASONING_EFFORT": "low",
+            "TIER3_REASONING_EFFORT": "high",
+            "AUTO_APPROVE_CLEAN_CLAIMS": "true",
+        },
+        env_path=env_file,
+    )
+    loaded = read_api_settings(env_path=env_file)
+    assert loaded["REASONING_EFFORT"] == "low"
+    assert loaded["TIER3_REASONING_EFFORT"] == "high"
+    assert loaded["AUTO_APPROVE_CLEAN_CLAIMS"] == "true"
+
+    # OpenCode endpoints receive configured reasoning_effort; DeepSeek official does not unless set
+    assert resolve_reasoning_effort("review", "https://opencode.ai/zen/go/v1") == "low"
+    assert resolve_reasoning_effort("tier3", "https://opencode.ai/zen/go/v1") == "high"
+    assert resolve_reasoning_effort("review", "https://api.deepseek.com/v1") == ""
+
+    # Auto-approve clean claims during extraction while leaving conflict claims pending
+    cfg = SystemConfig(
+        runtime_root=temp_runtime,
+        external_store_root=temp_external_store,
+        max_cpu_threads=4,
+    )
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+    html_file = temp_runtime / "p.html"
+    html_file.write_text(sample_html, encoding="utf-8")
+    ctrl.ingest_local_html("2506.00001", html_file)
+
+    class _MixedExtractor(ClaimExtractorProtocol):
+        def extract_claims(
+            self,
+            paper_id: str,
+            title: str,
+            markdown: str,
+            anchors: list[Anchor],
+            source_priority: int = 1,
+            max_claims: int = 8,
+        ) -> list[ClaimRecord]:
+            return [
+                ClaimRecord(
+                    claim_id="c-clean-auto",
+                    paper_id=paper_id,
+                    claim_type="result",
+                    mechanism="MLA compresses KV cache",
+                    result="93.3% KV cache reduction",
+                    source_anchor="sec-intro",
+                    scale_boundary="7B",
+                ),
+                ClaimRecord(
+                    claim_id="c-conflict-pending",
+                    paper_id=paper_id,
+                    claim_type="result",
+                    mechanism="MLA compresses KV cache",
+                    result="99.1% KV cache reduction",
+                    source_anchor="sec-intro",
+                    scale_boundary="7B",
+                ),
+            ]
+
+        def retry_rejected_claims(
+            self,
+            paper_id: str,
+            title: str,
+            markdown: str,
+            anchors: list[Anchor],
+            rejected: list[tuple[ClaimRecord, ValidationOutcome]],
+            source_priority: int = 1,
+        ) -> list[ClaimRecord]:
+            return []
+
+    ctrl.extract_claims_for_paper(
+        "2506.00001",
+        extractor=_MixedExtractor(),
+        auto_approve_clean=True,
+    )
+    # Clean claim was auto-approved & indexed into LanceDB; conflict claim remains pending
+    assert ctrl.get_status()["indexed_claims"] == 1
+    assert ctrl.get_status()["pending_reviews"] == 1
+    items = {i.claim.claim_id: i for i in ctrl.list_review_queue()}
+    assert items["c-clean-auto"].approved is True
+    assert items["c-conflict-pending"].approved is False
+
+    # Concurrent AI audit + skip_audited avoids re-auditing already-annotated claims
+    auditor = _CancellingAuditor(cancel_event=None)
+    res1 = ctrl.ai_audit_review_queue(
+        paper_id="2506.00001",
+        only_conflicts=True,
+        auto_apply=False,
+        auditor=auditor,
+        max_workers=4,
+        skip_audited=True,
+    )
+    assert res1["audited"] == 1
+    assert auditor.calls == 1
+
+    # Second run with skip_audited=True skips already-audited item (0 extra calls)
+    res2 = ctrl.ai_audit_review_queue(
+        paper_id="2506.00001",
+        only_conflicts=True,
+        auto_apply=False,
+        auditor=auditor,
+        max_workers=4,
+        skip_audited=True,
+    )
+    assert res2["audited"] == 0
+    assert auditor.calls == 1

@@ -19,7 +19,7 @@ _OPENCODE_SESSION_ID = f"ai-arch-kb-{uuid.uuid4().hex[:12]}"
 def create_openai_client(
     api_key: str,
     base_url: str | None = None,
-    timeout: float | None = None,
+    timeout: float | None = 90.0,
     *,
     is_embedding: bool = False,
 ) -> OpenAI:
@@ -35,6 +35,25 @@ def create_openai_client(
     if clean_url and "opencode.ai" in clean_url.lower():
         kwargs["default_headers"] = {"x-opencode-session": _OPENCODE_SESSION_ID}
     return OpenAI(**kwargs)
+
+
+def resolve_reasoning_effort(role: str, base_url: str = "") -> str:
+    """Resolve reasoning_effort ('low'|'medium'|'high'|'max'|'') safely for the target endpoint."""
+    # DeepSeek official API rejects the OpenAI reasoning_effort parameter on chat/reasoner models.
+    if "api.deepseek.com" in base_url.lower():
+        return ""
+    key = "TIER3_REASONING_EFFORT" if role.strip().lower() == "tier3" else "REASONING_EFFORT"
+    default_val = "high" if key == "TIER3_REASONING_EFFORT" else "low"
+    val = os.environ.get(key, default_val).strip().lower()
+    if val in ("low", "medium", "high", "max"):
+        return val
+    return ""
+
+
+def default_auto_approve_clean() -> bool:
+    """Return whether hard-validated clean claims should auto-approve into LanceDB."""
+    raw = os.environ.get("AUTO_APPROVE_CLEAN_CLAIMS", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 API_SETTING_KEYS: tuple[str, ...] = (
@@ -65,6 +84,9 @@ API_SETTING_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "EMBEDDING_MODEL",
+    "REASONING_EFFORT",
+    "TIER3_REASONING_EFFORT",
+    "AUTO_APPROVE_CLEAN_CLAIMS",
     "SINGLE_CALL_BUDGET_USD",
     "DAILY_BUDGET_USD",
 )
@@ -338,6 +360,9 @@ def read_api_settings(env_path: Path | None = None) -> dict[str, str]:
         "OPENAI_API_KEY": "",
         "OPENAI_BASE_URL": "",
         "EMBEDDING_MODEL": "text-embedding-3-small",
+        "REASONING_EFFORT": "low",
+        "TIER3_REASONING_EFFORT": "high",
+        "AUTO_APPROVE_CLEAN_CLAIMS": "true",
         "SINGLE_CALL_BUDGET_USD": "0.25",
         "DAILY_BUDGET_USD": "2.00",
     }
