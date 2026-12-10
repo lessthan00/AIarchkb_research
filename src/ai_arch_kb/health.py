@@ -238,7 +238,10 @@ def clean_boilerplate_snapshots(
     freed_kb = 0.0
     cleaned_papers: list[str] = []
 
-    with permission_controller.writable_scope("clean boilerplate snapshots & meta urls"):
+    scoped_targets = [Path(i.local_path) for i in issues] + [p for _, p, _, _ in dirty_meta_files]
+    with permission_controller.writable_scope(
+        "clean boilerplate snapshots & meta urls", target_paths=scoped_targets
+    ):
         for issue in issues:
             target = Path(issue.local_path)
             if target.exists() and target.is_dir():

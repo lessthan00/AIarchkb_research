@@ -350,7 +350,9 @@ class DesktopController:
         kept_warnings = [w for w in old_warnings if w.get("code") != "BROKEN_FORMULA"]
         updated_warnings = kept_warnings + broken_lines
 
-        with self.permissions.writable_scope(f"manual fix paper.md for {clean_id}"):
+        with self.permissions.writable_scope(
+            f"manual fix paper.md for {clean_id}", target_paths=[bundle_dir]
+        ):
             (bundle_dir / "paper.md").write_text(new_markdown, encoding="utf-8")
             old_warnings_path.write_text(
                 json.dumps(updated_warnings, indent=2, ensure_ascii=False),
@@ -683,7 +685,8 @@ class DesktopController:
 
         full_zh = "\n\n".join(translated_parts).strip() + "\n"
         with self.permissions.writable_scope(
-            f"save full Chinese translation paper_zh.md for {clean_id}"
+            f"save full Chinese translation paper_zh.md for {clean_id}",
+            target_paths=[bundle_dir],
         ):
             zh_path.write_text(full_zh, encoding="utf-8")
         return full_zh
@@ -781,7 +784,9 @@ class DesktopController:
         if not bundle_dir.exists() or not bundle_dir.is_dir():
             return False
 
-        with self.permissions.writable_scope(f"delete paper bundle {clean_id}"):
+        with self.permissions.writable_scope(
+            f"delete paper bundle {clean_id}", target_paths=[bundle_dir]
+        ):
             _force_rmtree(bundle_dir)
 
         self.summary_cache.delete(clean_id)
@@ -1054,7 +1059,9 @@ class DesktopController:
 
     def approve_claim(self, claim_id: str, reviewer_note: str = "") -> ReviewItem:
         item = self.review_queue.approve(claim_id, reviewer_note=reviewer_note)
-        with self.permissions.writable_scope(f"desktop approve {claim_id}"):
+        with self.permissions.writable_scope(
+            f"desktop approve {claim_id}", target_paths=[self.config.lancedb_dir]
+        ):
             self.store.upsert_claims([item.claim])
         return item
 
@@ -1081,7 +1088,10 @@ class DesktopController:
             targets.append(updated.claim)
             approved_ids.append(updated.claim.claim_id)
         if targets:
-            with self.permissions.writable_scope(f"batch approve {len(targets)} clean claims"):
+            with self.permissions.writable_scope(
+                f"batch approve {len(targets)} clean claims",
+                target_paths=[self.config.lancedb_dir],
+            ):
                 self.store.upsert_claims(targets)
         return approved_ids
 

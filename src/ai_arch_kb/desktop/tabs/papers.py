@@ -115,23 +115,31 @@ def build_papers_tab(ctx: UIContext) -> None:
         with ui.row().classes("w-full justify-end gap-2"):
             ui.button("取消", on_click=delete_confirm_dialog.close).props("flat")
 
-            def _confirm_delete_paper() -> None:
-                pid = str(state["reader_pid"])
-                delete_confirm_dialog.close()
-                if not pid:
-                    return
-                try:
-                    ok = controller.delete_paper(pid)
-                    reader_dialog.close()
-                    ctx.emit("papers", "review", "header", "overview")
-                    ui.notify(
-                        f"已删除论文 {pid}" if ok else f"未找到论文 {pid}",
-                        type="positive" if ok else "warning",
-                    )
-                except Exception as exc:
-                    ui.notify(f"删除失败: {exc}", type="negative")
+            confirm_del_btn = ui.button("确认删除").props("color=negative")
 
-            ui.button("确认删除", on_click=_confirm_delete_paper).props("color=negative")
+            async def _confirm_delete_paper() -> None:
+                pid = str(state["reader_pid"])
+                if not pid:
+                    delete_confirm_dialog.close()
+                    return
+
+                async def _task() -> None:
+                    try:
+                        ok = await run.io_bound(controller.delete_paper, pid)
+                        delete_confirm_dialog.close()
+                        reader_dialog.close()
+                        ctx.emit("papers", "review", "header", "overview")
+                        ui.notify(
+                            f"已删除论文 {pid}" if ok else f"未找到论文 {pid}",
+                            type="positive" if ok else "warning",
+                        )
+                    except Exception as exc:
+                        delete_confirm_dialog.close()
+                        ui.notify(f"删除失败: {exc}", type="negative")
+
+                await run_with_button_loading(confirm_del_btn, _task)
+
+            confirm_del_btn.on_click(_confirm_delete_paper)
 
     def _open_reader_dir() -> None:
         pid = str(state["reader_pid"])

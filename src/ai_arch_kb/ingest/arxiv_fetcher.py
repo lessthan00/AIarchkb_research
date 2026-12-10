@@ -175,7 +175,9 @@ def save_source_bundle(
         source_priority=1,
     )
 
-    with permission_controller.writable_scope(f"archive source bundle {paper_id}"):
+    with permission_controller.writable_scope(
+        f"archive source bundle {paper_id}", target_paths=[bundle_dir]
+    ):
         bundle_dir.mkdir(parents=True, exist_ok=True)
         (bundle_dir / "paper.html").write_text(html, encoding="utf-8")
         (bundle_dir / "paper.md").write_text(parsed.markdown, encoding="utf-8")
@@ -464,7 +466,9 @@ def snapshot_github_repo(
     git_env = dict(os.environ)
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
 
-    with permission_controller.writable_scope(f"snapshot github repo {repo_name}"):
+    with permission_controller.writable_scope(
+        f"snapshot github repo {repo_name}", target_paths=[target_dir]
+    ):
         snapshots_dir.mkdir(parents=True, exist_ok=True)
         if target_dir.exists():
             _force_rmtree(target_dir)

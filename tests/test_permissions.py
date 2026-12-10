@@ -77,3 +77,29 @@ def test_agent_sandbox_guard_enforces_workspace_only_writes(temp_runtime: Path) 
         guard.assert_can_write(ledger_dir / "ledger.jsonl")
     with pytest.raises(AgentSandboxError):
         guard.assert_can_write(temp_runtime / "outside.txt")
+
+
+def test_scoped_writable_scope_only_touches_target_paths(temp_runtime: Path) -> None:
+    chassis = temp_runtime / "readonly_chassis"
+    dir_a = chassis / "sources" / "paper_a"
+    dir_b = chassis / "sources" / "paper_b"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    dir_b.mkdir(parents=True, exist_ok=True)
+    file_a = dir_a / "paper.md"
+    file_b = dir_b / "paper.md"
+    file_a.write_text("a", encoding="utf-8")
+    file_b.write_text("b", encoding="utf-8")
+
+    controller = PermissionController(chassis)
+    controller.lock()
+
+    with controller.writable_scope("update paper_a only", target_paths=[dir_a]):
+        assert controller.is_writable() is True
+        file_a.write_text("a-updated", encoding="utf-8")
+        # Sibling directory remains OS read-only even inside scoped write!
+        with pytest.raises(PermissionError):
+            file_b.write_text("tampered-b", encoding="utf-8")
+
+    assert controller.is_writable() is False
+    with pytest.raises(PermissionError):
+        file_a.write_text("after-exit", encoding="utf-8")

@@ -71,13 +71,18 @@ class PermissionController:
                 f"Read-only chassis is LOCKED; refused operation: {operation}"
             )
 
-    def _apply_os_mode(self, writable: bool) -> None:
-        if not self.chassis_root.exists():
-            return
-        for root, _dirs, files in os.walk(self.chassis_root):
-            root_path = Path(root)
-            for name in files:
-                _set_file_writable(root_path / name, writable)
+    def _apply_os_mode(self, writable: bool, roots: Sequence[Path] | None = None) -> None:
+        targets = list(roots) if roots is not None else [self.chassis_root]
+        for target in targets:
+            if not target.exists():
+                continue
+            if target.is_file():
+                _set_file_writable(target, writable)
+                continue
+            for root, _dirs, files in os.walk(target):
+                root_path = Path(root)
+                for name in files:
+                    _set_file_writable(root_path / name, writable)
 
     def unlock(self, reason: str = "manual unlock") -> None:
         self.chassis_root.mkdir(parents=True, exist_ok=True)
@@ -97,16 +102,29 @@ class PermissionController:
         self.lock(reason=reason)
 
     @contextmanager
-    def writable_scope(self, reason: str) -> Iterator[None]:
-        """Temporarily unlock chassis for a single controlled write, always restoring lock."""
+    def writable_scope(
+        self,
+        reason: str,
+        target_paths: Sequence[Path] | None = None,
+    ) -> Iterator[None]:
+        """Temporarily unlock chassis (or specific target_paths) for a write, always re-locking."""
         was_writable = self.is_writable()
         if not was_writable:
-            self.unlock(reason=reason)
+            if target_paths is not None:
+                self.chassis_root.mkdir(parents=True, exist_ok=True)
+                self._apply_os_mode(writable=True, roots=target_paths)
+                self._write_state(writable=True, reason=reason)
+            else:
+                self.unlock(reason=reason)
         try:
             yield
         finally:
             if not was_writable:
-                self.lock(reason=f"auto-lock after: {reason}")
+                if target_paths is not None:
+                    self._apply_os_mode(writable=False, roots=target_paths)
+                    self._write_state(writable=False, reason=f"auto-lock after: {reason}")
+                else:
+                    self.lock(reason=f"auto-lock after: {reason}")
 
 
 def _is_within(target: Path, root: Path) -> bool:
