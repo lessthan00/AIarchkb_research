@@ -31,7 +31,7 @@ __all__ = [
 _NAV_ITEMS: tuple[tuple[str, str, str, Callable[[UIContext], None]], ...] = (
     ("overview", "总览与体检", "dashboard", build_overview_tab),
     ("papers", "论文库与导入", "menu_book", build_papers_tab),
-    ("review", "人工审阅队列", "fact_check", build_review_tab),
+    ("review", "结论入库审核", "fact_check", build_review_tab),
     ("search", "检索与反方质询", "travel_explore", build_search_tab),
     ("workspace", "实验与代码对照", "science", build_workspace_tab),
 )
@@ -74,8 +74,12 @@ def build_desktop_ui(controller: DesktopController) -> None:
             status_labels["claims"].text = (
                 f"论文: {st['paper_count']} | "
                 f"代码快照: {st['papers_pulled']}/{st['papers_with_repo']}篇 | "
-                f"已入库: {st['indexed_claims']} | 待审阅: {st['pending_reviews']}"
+                f"已入库: {st['indexed_claims']} | 待审核结论: {st['pending_reviews']}"
             )
+            review_btn = nav_buttons.get("review")
+            if review_btn is not None:
+                pending_n = int(st["pending_reviews"])
+                review_btn.text = f"结论入库审核 ({pending_n})" if pending_n > 0 else "结论入库审核"
 
         ctx.on("header", refresh_header)
 

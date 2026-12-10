@@ -598,9 +598,9 @@ def build_papers_tab(ctx: UIContext) -> None:
                 .props("debounce=250 clearable")
             )
             paper_status_filter = ui.select(
-                options={"all": "全部格式", "ok": "格式正常", "needs_review": "待人工审查"},
+                options={"all": "全部格式", "ok": "格式正常", "needs_review": "格式预警"},
                 value="all",
-                label="格式状态",
+                label="排版格式",
             ).classes("w-36")
             paper_intro_filter = ui.select(
                 options={"all": "全部简介", "translated": "已有中文", "untranslated": "待翻译"},
@@ -704,10 +704,10 @@ def build_papers_tab(ctx: UIContext) -> None:
                                 ui.label(str(card["title"])).classes("font-semibold text-sm")
                             with ui.row().classes("items-center gap-2"):
                                 if card["format_reviewed"]:
-                                    ui.badge("人工已确认", color="teal")
+                                    ui.badge("格式已确认", color="teal")
                                 elif needs_review:
                                     ui.badge(
-                                        f"待审查（{card['warning_count']} 预警）",
+                                        f"格式预警（{card['warning_count']} 条）",
                                         color="negative",
                                     )
                                 else:

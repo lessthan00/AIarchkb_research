@@ -144,7 +144,8 @@ def build_search_tab(ctx: UIContext) -> None:
                 with search_results:
                     if not resp.hits:
                         ui.label(
-                            "未命中已过审结论，请先完成抽取并在「人工审阅队列」过审入库。"
+                            "未命中已过审结论，请先在「论文库与导入」抽取结论，"
+                            "并在「结论入库审核」过审入库。"
                         ).classes("text-slate-400")
                         return
                     for hit in resp.hits:

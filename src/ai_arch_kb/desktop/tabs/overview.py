@@ -19,7 +19,7 @@ def build_overview_tab(ctx: UIContext) -> None:
             ("papers", "已归档论文", "text-sky-300"),
             ("snapshots", "论文源码快照", "text-teal-300"),
             ("claims", "LanceDB 已入库结论", "text-emerald-300"),
-            ("pending", "待人工审阅结论", "text-amber-300"),
+            ("pending", "待审核入库结论", "text-amber-300"),
             ("budget", "今日 API 消耗 / 预算", "text-purple-300"),
         ):
             with ui.card().classes("flex-1 kb-kpi-card p-3"):

@@ -10,6 +10,11 @@ from ai_arch_kb.desktop.ui_shared import UIContext
 def build_review_tab(ctx: UIContext) -> None:
     controller = ctx.controller
 
+    ui.label(
+        "结论入库审核闸门：一档 AI 从论文抽取的结构化结论（ClaimRecord）会先进入此队列，"
+        "人工确认或批量过审无冲突项后才会写入 LanceDB 供「检索与反方质询」使用。"
+    ).classes("text-xs text-slate-400 mb-1")
+
     with ui.row().classes("w-full items-center gap-3"):
         rev_pid_filter = (
             ui.input("按 paper_id 筛选（可选）").classes("w-56").props("debounce=250 clearable")
@@ -53,7 +58,18 @@ def build_review_tab(ctx: UIContext) -> None:
 
         with review_container:
             if not items:
-                ui.label("当前筛选条件下审阅队列为空。").classes("text-slate-400")
+                with ui.card().classes("w-full bg-slate-900/70"):
+                    ui.label("当前筛选条件下暂无待审核的抽取结论。").classes(
+                        "text-slate-300 text-sm"
+                    )
+                    ui.label(
+                        "请先在「论文库与导入」点击「批量抽取 5 篇结论」或单篇「一档抽取结论」，"
+                        "抽取出的结构化结论将自动出现在这里等待入库审核。"
+                    ).classes("text-xs text-slate-400")
+                    ui.button(
+                        "前往论文库抽取结论 →",
+                        on_click=lambda: ctx.navigate("papers"),
+                    ).props("dense color=primary").classes("mt-2")
                 return
             for item in items:
                 c = item.claim
