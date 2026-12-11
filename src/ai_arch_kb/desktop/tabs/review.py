@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 from nicegui import run, ui
 
@@ -15,14 +16,15 @@ from ai_arch_kb.desktop.ui_shared import (
 
 def build_review_tab(ctx: UIContext) -> None:
     controller = ctx.controller
+    state: dict[str, int] = {"page": 1, "page_size": 20}
 
     ui.label(
-        "结论入库审核闸门：AI 交叉二审已升级为按论文批量读取真实全文 paper.md"
-        "（每篇 1 次请求 · 4 并发 · 断点续审），"
-        "告别碎片锚点误判；仅 AI 判定存疑的条目需人工复核。"
+        "结论入库审核闸门：流水线仅沉淀核心【研究思路 → 研究后果 → 成立边界】，"
+        "由异构 AI 对照 paper.md 整篇二审把关；页面渲染严格只读，不会绕过 AI 二审自动入库。"
     ).classes("text-xs text-slate-400 mb-1")
 
     model_pair_box = ui.row().classes("w-full items-center gap-2 mb-1")
+    failures_banner_box = ui.column().classes("w-full mb-1")
 
     def _render_model_pair_banner() -> None:
         model_pair_box.clear()
@@ -44,7 +46,38 @@ def build_review_tab(ctx: UIContext) -> None:
                     on_click=lambda: ctx.navigate("settings"),
                 ).props("dense flat size=sm color=amber")
 
+    def _render_failures_banner() -> None:
+        failures_banner_box.clear()
+        fails = controller.load_batch_failures()
+        if not fails:
+            return
+        with (
+            failures_banner_box,
+            ui.card().classes("w-full bg-red-950/40 border border-red-700/60 p-3 gap-1"),
+        ):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label(
+                    f"检测到 {len(fails)} 篇批量抽取失败论文（可在论文库点「一键抽取」断点补齐）："
+                ).classes("text-xs font-semibold text-red-300")
+
+                def _clear_fails() -> None:
+                    controller.clear_batch_failures()
+                    _render_failures_banner()
+                    ui.notify("已清除批量失败记录", type="info")
+
+                ui.button("清除失败记录", on_click=_clear_fails).props(
+                    "dense flat size=sm color=amber"
+                )
+            for pid, info in list(fails.items())[:8]:
+                err_txt = str(info.get("error", ""))[:140]
+                ui.label(f"• {pid}：{err_txt}").classes("text-xs text-red-200")
+            if len(fails) > 8:
+                ui.label(f"… 另有 {len(fails) - 8} 篇详见 staging/batch_failures.json").classes(
+                    "text-xs text-red-300"
+                )
+
     _render_model_pair_banner()
+    _render_failures_banner()
 
     with ui.row().classes("w-full items-center gap-3"):
         rev_pid_filter = (
@@ -52,14 +85,20 @@ def build_review_tab(ctx: UIContext) -> None:
         )
         rev_status_filter = ui.select(
             options={
-                "pending": "仅看：待审核结论",
+                "pending": "仅看：全部待审核",
+                "needs_human": "仅看：AI 存疑待人工",
                 "conflict": "仅看：有数值/公式冲突项",
-                "all": "全部结论",
                 "approved": "仅看：已过审入库",
+                "all": "全部结论",
             },
             value="pending",
             label="审阅状态",
         ).classes("w-48")
+        page_size_sel = ui.select(
+            options={10: "10/页", 20: "20/页", 50: "50/页"},
+            value=20,
+            label="每页",
+        ).classes("w-24")
 
         only_conflict_sw = ui.switch("仅审有差异项", value=False)
         auto_apply_sw = ui.switch("AI 自动过审入库/驳回", value=True)
@@ -67,6 +106,7 @@ def build_review_tab(ctx: UIContext) -> None:
         cancel_audit_btn = ui.button("中止二审").props("dense flat color=negative")
         cancel_audit_btn.disable()
         ui.button("刷新", on_click=lambda: render_review_queue()).props("dense flat")
+
         clear_kb_dialog = ui.dialog()
         with clear_kb_dialog, ui.card().classes("p-4 gap-3 max-w-md"):
             ui.label("确认清空已入库结论？").classes("text-base font-bold text-red-400")
@@ -145,9 +185,27 @@ def build_review_tab(ctx: UIContext) -> None:
             on_click=clear_kb_dialog.open,
         ).props("dense flat color=negative")
 
-    review_stats_label = ui.label("").classes("text-xs text-sky-300 mt-1")
+    with ui.row().classes("w-full items-center justify-between mt-1"):
+        review_stats_label = ui.label("").classes("text-xs text-sky-300")
+        with ui.row().classes("items-center gap-2"):
+            prev_btn = ui.button("上一页").props("dense flat size=sm")
+            page_indicator = ui.label("第 1 / 1 页").classes("text-xs text-slate-300")
+            next_btn = ui.button("下一页").props("dense flat size=sm")
+
     review_container = ui.column().classes("w-full gap-3 mt-2")
     audit_cancel_holder: list[threading.Event | None] = [None]
+
+    def _go_page(delta: int) -> None:
+        state["page"] = max(1, int(state["page"]) + delta)
+        render_review_queue()
+
+    prev_btn.on_click(lambda: _go_page(-1))
+    next_btn.on_click(lambda: _go_page(1))
+
+    def _reset_and_render(_e: Any = None) -> None:
+        state["page"] = 1
+        state["page_size"] = int(page_size_sel.value or 20)
+        render_review_queue()
 
     def do_cancel_audit() -> None:
         ev = audit_cancel_holder[0]
@@ -164,7 +222,7 @@ def build_review_tab(ctx: UIContext) -> None:
             audit_cancel_holder[0] = cancel_ev
             cancel_audit_btn.enable()
             review_stats_label.text = (
-                "正在调用「AI 结论二审」配置的模型对照原文摘录交叉核验待审结论..."
+                "正在调用「AI 结论二审」配置的模型对照 paper.md 交叉核验待审结论..."
             )
 
             def _on_prog(idx: int, total: int, cid: str) -> None:
@@ -206,27 +264,21 @@ def build_review_tab(ctx: UIContext) -> None:
 
     def render_review_queue() -> None:
         _render_model_pair_banner()
+        _render_failures_banner()
         review_container.clear()
-        reval = controller.revalidate_pending_review_queue()
-        if reval["cleared_conflicts"] or reval["auto_approved"]:
-            ctx.emit("header", "overview")
-            ui.notify(
-                f"已按所属章节上下文重算摘录：消除误报冲突 {reval['cleared_conflicts']} 条，"
-                f"自动入库无冲突 {reval['auto_approved']} 条",
-                type="positive",
-            )
+
         all_items = controller.list_review_queue()
         pending_all = [i for i in all_items if not i.approved]
+        needs_human_cnt = sum(1 for i in pending_all if i.ai_verdict == "needs_human")
         conflict_cnt = sum(
             1
             for i in pending_all
             if i.validation.numeric_mismatches or i.validation.formula_mismatches
         )
-        clean_cnt = len(pending_all) - conflict_cnt
         approved_cnt = len(all_items) - len(pending_all)
         review_stats_label.text = (
-            f"队列统计：待审 {len(pending_all)} 条（无冲突 {clean_cnt} · 有冲突 {conflict_cnt}） | "
-            f"已过审入库 {approved_cnt} 条"
+            f"队列统计：待审 {len(pending_all)} 条（AI 存疑待人工 {needs_human_cnt} · "
+            f"数值/公式差异 {conflict_cnt}） | 已过审入库 {approved_cnt} 条"
         )
 
         pid_kw = str(rev_pid_filter.value or "").strip().lower()
@@ -238,6 +290,8 @@ def build_review_tab(ctx: UIContext) -> None:
             )
             if st_mode == "pending" and item.approved:
                 continue
+            if st_mode == "needs_human" and (item.approved or item.ai_verdict != "needs_human"):
+                continue
             if st_mode == "conflict" and (item.approved or not has_conflict):
                 continue
             if st_mode == "approved" and not item.approved:
@@ -246,15 +300,31 @@ def build_review_tab(ctx: UIContext) -> None:
                 continue
             items.append(item)
 
+        size = max(1, int(state["page_size"]))
+        total_filtered = len(items)
+        total_pages = max(1, (total_filtered + size - 1) // size)
+        cur_page = max(1, min(int(state["page"]), total_pages))
+        state["page"] = cur_page
+        start = (cur_page - 1) * size
+        page_items = items[start : start + size]
+
+        page_indicator.text = f"第 {cur_page} / {total_pages} 页（匹配 {total_filtered} 条）"
+        if cur_page <= 1:
+            prev_btn.disable()
+        else:
+            prev_btn.enable()
+        if cur_page >= total_pages:
+            next_btn.disable()
+        else:
+            next_btn.enable()
+
         with review_container:
-            if not items:
+            if not page_items:
                 with ui.card().classes("w-full bg-slate-900/70"):
-                    ui.label("当前筛选条件下暂无待审核的抽取结论。").classes(
-                        "text-slate-300 text-sm"
-                    )
+                    ui.label("当前筛选条件下暂无符合的抽取结论。").classes("text-slate-300 text-sm")
                     ui.label(
-                        "请先在「论文库与导入」点击「批量抽取未抽取论文」或单篇「一档抽取结论」，"
-                        "抽取出的结构化结论将自动出现在这里等待入库审核。"
+                        "可在「论文库与导入」点击「一键抽取 + AI 全文二审入库」或单篇"
+                        "「抽取+AI二审入库」；仅 AI 判定存疑的条目会留在此处等待人工复核。"
                     ).classes("text-xs text-slate-400")
                     ui.button(
                         "前往论文库抽取结论 →",
@@ -262,7 +332,7 @@ def build_review_tab(ctx: UIContext) -> None:
                     ).props("dense color=primary").classes("mt-2")
                 return
 
-            for item in items:
+            for item in page_items:
                 c = item.claim
                 v = item.validation
                 with ui.card().classes("w-full bg-slate-900/70"):
@@ -272,9 +342,9 @@ def build_review_tab(ctx: UIContext) -> None:
                         with ui.row().classes("items-center gap-1"):
                             if item.ai_verdict:
                                 verdict_map = {
-                                    "approve": ("AI 建议过审", "positive"),
+                                    "approve": ("AI 二审过审", "positive"),
                                     "reject": ("AI 建议驳回", "negative"),
-                                    "needs_human": ("AI 建议人工复核", "amber"),
+                                    "needs_human": ("AI 存疑待人工", "amber"),
                                 }
                                 v_lbl, v_col = verdict_map.get(
                                     item.ai_verdict, (item.ai_verdict, "grey")
@@ -283,15 +353,17 @@ def build_review_tab(ctx: UIContext) -> None:
                             if item.approved:
                                 ui.badge("已过审入库", color="positive")
                             else:
-                                ui.badge("待人工确认", color="warning")
+                                ui.badge("待人工复核", color="warning")
 
                     ui.html(
                         render_markdown_with_math_html(
-                            f"**机理：** {c.mechanism}  \n**结论：** {c.result}"
+                            f"**研究思路：** {c.mechanism}  \n**研究后果：** {c.result}"
                         ),
                         sanitize=False,
                     ).classes("text-sm kb-math-target kb-selectable")
-                    ui.label(f"规模边界: {c.scale_boundary}").classes("text-xs text-amber-300")
+                    ui.label(f"成立与规模边界：{c.scale_boundary}").classes(
+                        "text-xs text-amber-300"
+                    )
 
                     if v.numeric_mismatches or v.formula_mismatches:
                         ui.label(
@@ -317,6 +389,49 @@ def build_review_tab(ctx: UIContext) -> None:
                             ).classes("text-xs text-slate-300 kb-math-target kb-selectable")
 
                     if not item.approved:
+                        with ui.expansion(
+                            "微调研究思路 / 研究后果 / 成立边界后入库",
+                            value=False,
+                        ).classes("w-full bg-slate-950/60 rounded mt-1"):
+                            mech_in = (
+                                ui.textarea("研究思路 (mechanism)", value=c.mechanism)
+                                .classes("w-full text-xs")
+                                .props("rows=2")
+                            )
+                            res_in = (
+                                ui.textarea("研究后果 (result)", value=c.result)
+                                .classes("w-full text-xs")
+                                .props("rows=2")
+                            )
+                            bnd_in = ui.input(
+                                "成立与规模边界 (scale_boundary)",
+                                value=c.scale_boundary,
+                            ).classes("w-full text-xs")
+
+                            def _save_and_approve(
+                                cid: str = c.claim_id,
+                                m_in: Any = mech_in,
+                                r_in: Any = res_in,
+                                b_in: Any = bnd_in,
+                            ) -> None:
+                                try:
+                                    controller.update_and_approve_claim(
+                                        cid,
+                                        mechanism=str(m_in.value or ""),
+                                        result=str(r_in.value or ""),
+                                        scale_boundary=str(b_in.value or ""),
+                                        reviewer_note="Desktop UI (人工微调入库)",
+                                    )
+                                    ui.notify(f"已保存微调并写入 LanceDB: {cid}", type="positive")
+                                    ctx.emit("review", "header", "overview")
+                                except Exception as exc:
+                                    ui.notify(f"保存入库失败: {exc}", type="negative")
+
+                            ui.button(
+                                "保存微调并入库",
+                                on_click=_save_and_approve,
+                            ).props("dense color=primary").classes("mt-1")
+
                         with ui.row().classes("gap-2 mt-2"):
 
                             def _approve(cid: str = c.claim_id) -> None:
@@ -334,7 +449,10 @@ def build_review_tab(ctx: UIContext) -> None:
                             )
                             ui.button("驳回", on_click=_reject).props("dense flat color=negative")
 
-    rev_pid_filter.on_value_change(lambda _e: render_review_queue())
-    rev_status_filter.on_value_change(lambda _e: render_review_queue())
+        ui.run_javascript("setTimeout(() => window.kbRenderMath && window.kbRenderMath(), 80);")
+
+    rev_pid_filter.on_value_change(_reset_and_render)
+    rev_status_filter.on_value_change(_reset_and_render)
+    page_size_sel.on_value_change(_reset_and_render)
     ctx.on("review", render_review_queue)
     render_review_queue()

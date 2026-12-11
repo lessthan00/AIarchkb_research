@@ -260,3 +260,60 @@ def test_batch_extract_persists_failures_json_and_applies_suggested_boundary(
     data = json.loads(fail_log.read_text(encoding="utf-8"))
     assert "2502.00020" in data
     assert "Simulated upstream timeout" in data["2502.00020"]["error"]
+
+    # Controller helper loads & clears batch_failures.json
+    loaded = ctrl.load_batch_failures()
+    assert "2502.00020" in loaded
+    assert ctrl.clear_batch_failures() is True
+    assert ctrl.load_batch_failures() == {}
+    assert ctrl.clear_batch_failures() is False
+
+
+def test_update_and_approve_claim_validates_non_empty_and_commits_edited_fields(
+    temp_runtime: Path,
+    temp_external_store: Path,
+) -> None:
+    cfg = SystemConfig(runtime_root=temp_runtime, external_store_root=temp_external_store)
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+
+    paper_md = (
+        "Multi-Head Latent Attention projects KV into low-rank latent vector. 93.3% KV cache."
+    )
+    orig = _claim(cid="2502.00099-c1", pid="2502.00099")
+    outcome = ctrl.validator.validate_against_paper(orig, paper_md)
+    ctrl.review_queue.enqueue(orig, outcome)
+
+    # Negative case: blank mechanism or result must be rejected
+    with pytest.raises(ValueError, match="mechanism"):
+        ctrl.update_and_approve_claim(
+            "2502.00099-c1",
+            mechanism="   ",
+            result="Valid result",
+            scale_boundary="7B",
+        )
+    with pytest.raises(ValueError, match="result"):
+        ctrl.update_and_approve_claim(
+            "2502.00099-c1",
+            mechanism="Valid idea",
+            result="",
+            scale_boundary="7B",
+        )
+
+    # Positive case: edited fields are saved in queue AND indexed in LanceDB, chassis stays locked
+    updated = ctrl.update_and_approve_claim(
+        "2502.00099-c1",
+        mechanism="Refined research idea: low-rank KV projection.",
+        result="Refined consequence: 93.3% KV cache savings.",
+        scale_boundary="7B-671B, 128K context.",
+        reviewer_note="Human edited",
+    )
+    assert updated.approved is True
+    assert updated.claim.mechanism == "Refined research idea: low-rank KV projection."
+    assert updated.claim.scale_boundary == "7B-671B, 128K context."
+    assert ctrl.permissions.is_writable() is False
+
+    indexed = ctrl.store.list_claims(paper_id="2502.00099")
+    assert len(indexed) == 1
+    assert indexed[0].mechanism == "Refined research idea: low-rank KV projection."
+    assert indexed[0].result == "Refined consequence: 93.3% KV cache savings."

@@ -1766,6 +1766,51 @@ class DesktopController:
             self.store.upsert_claims([item.claim])
         return item
 
+    def update_and_approve_claim(
+        self,
+        claim_id: str,
+        *,
+        mechanism: str,
+        result: str,
+        scale_boundary: str,
+        reviewer_note: str = "Desktop UI (edited)",
+    ) -> ReviewItem:
+        """Edit a pending claim's core fields, approve it, and commit to LanceDB."""
+        self.review_queue.update_claim_fields(
+            claim_id,
+            mechanism=mechanism,
+            result=result,
+            scale_boundary=scale_boundary,
+        )
+        return self.approve_claim(claim_id, reviewer_note=reviewer_note)
+
+    def load_batch_failures(self) -> dict[str, dict[str, str]]:
+        """Read persisted batch extraction failure records from staging/batch_failures.json."""
+        fail_path = self.config.staging_dir / "batch_failures.json"
+        if not fail_path.exists():
+            return {}
+        try:
+            raw = json.loads(fail_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k): {
+                "error": str(v.get("error", "")) if isinstance(v, dict) else str(v),
+                "timestamp": str(v.get("timestamp", "")) if isinstance(v, dict) else "",
+            }
+            for k, v in raw.items()
+        }
+
+    def clear_batch_failures(self) -> bool:
+        """Delete staging/batch_failures.json if present."""
+        fail_path = self.config.staging_dir / "batch_failures.json"
+        if not fail_path.exists():
+            return False
+        fail_path.unlink(missing_ok=True)
+        return True
+
     def reject_claim(self, claim_id: str) -> bool:
         return self.review_queue.reject(claim_id)
 

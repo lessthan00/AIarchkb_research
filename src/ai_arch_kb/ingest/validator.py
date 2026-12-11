@@ -350,6 +350,31 @@ class ReviewQueue:
             "missing_ids": missing_ids,
         }
 
+    def update_claim_fields(
+        self,
+        claim_id: str,
+        *,
+        mechanism: str,
+        result: str,
+        scale_boundary: str,
+    ) -> ReviewItem:
+        """Update a pending claim's core research fields atomically before approval."""
+        clean_mech = mechanism.strip()
+        clean_res = result.strip()
+        if not clean_mech:
+            raise ValueError("mechanism (研究思路) must not be empty.")
+        if not clean_res:
+            raise ValueError("result (研究后果) must not be empty.")
+        items = self._load()
+        for item in items:
+            if item.claim.claim_id == claim_id:
+                item.claim.mechanism = clean_mech
+                item.claim.result = clean_res
+                item.claim.scale_boundary = scale_boundary.strip()
+                self._save(items)
+                return item
+        raise KeyError(f"Claim '{claim_id}' not found in review queue.")
+
     def approve(self, claim_id: str, reviewer_note: str = "") -> ReviewItem:
         items = self._load()
         for item in items:
