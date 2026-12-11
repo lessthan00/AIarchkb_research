@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ai_arch_kb.config import atomic_write_text
 from ai_arch_kb.schemas import Anchor, ClaimRecord, ReviewItem, ValidationOutcome
 
 _NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?(?:%|(?:[xX]|[KMBT])\b)?")
@@ -238,12 +238,11 @@ class ReviewQueue:
         return [ReviewItem.model_validate(item) for item in raw]
 
     def _save(self, items: list[ReviewItem]) -> None:
-        tmp = self.queue_path.with_suffix(".tmp")
-        tmp.write_text(
+        atomic_write_text(
+            self.queue_path,
             json.dumps([i.model_dump() for i in items], indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        os.replace(tmp, self.queue_path)
 
     def enqueue(self, claim: ClaimRecord, validation: ValidationOutcome) -> ReviewItem:
         if not validation.accepted:

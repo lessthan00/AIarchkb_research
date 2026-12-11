@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ai_arch_kb.config import atomic_write_text
 from ai_arch_kb.schemas import LedgerEvent
 
 
@@ -37,6 +38,7 @@ class BudgetLedger:
         self.single_call_budget_usd = single_call_budget_usd
         self.daily_budget_usd = daily_budget_usd
         self.max_fix_loops = max_fix_loops
+        self._lock = threading.Lock()
 
     @staticmethod
     def _today() -> str:
@@ -92,14 +94,13 @@ class BudgetLedger:
         }
 
     def _write_snapshot_atomic(self, snapshot: dict[str, Any]) -> None:
-        tmp_path = self.snapshot_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.snapshot_path)
+        atomic_write_text(self.snapshot_path, json.dumps(snapshot, indent=2), encoding="utf-8")
 
     def get_snapshot(self) -> dict[str, Any]:
-        snapshot = self._compute_snapshot()
-        self._write_snapshot_atomic(snapshot)
-        return snapshot
+        with self._lock:
+            snapshot = self._compute_snapshot()
+            self._write_snapshot_atomic(snapshot)
+            return snapshot
 
     def check_loop_limit(self, loop_count: int) -> None:
         if loop_count > self.max_fix_loops:
@@ -122,28 +123,29 @@ class BudgetLedger:
                 f"${self.single_call_budget_usd:.4f}"
             )
 
-        snap = self._compute_snapshot()
-        projected = float(snap["daily_spent_usd"]) + float(snap["daily_reserved_usd"])
-        if projected + estimated_cost_usd > self.daily_budget_usd:
-            raise BudgetExceededError(
-                f"Projected daily cost ${projected + estimated_cost_usd:.4f} exceeds "
-                f"daily budget ${self.daily_budget_usd:.4f}"
-            )
+        with self._lock:
+            snap = self._compute_snapshot()
+            projected = float(snap["daily_spent_usd"]) + float(snap["daily_reserved_usd"])
+            if projected + estimated_cost_usd > self.daily_budget_usd:
+                raise BudgetExceededError(
+                    f"Projected daily cost ${projected + estimated_cost_usd:.4f} exceeds "
+                    f"daily budget ${self.daily_budget_usd:.4f}"
+                )
 
-        tx_id = uuid.uuid4().hex[:12]
-        self._append_event(
-            LedgerEvent(
-                tx_id=tx_id,
-                event_type="pre_deduct",
-                model=model,
-                stage=stage,
-                estimated_cost_usd=estimated_cost_usd,
-                hop_count=hop_count,
-                loop_count=loop_count,
+            tx_id = uuid.uuid4().hex[:12]
+            self._append_event(
+                LedgerEvent(
+                    tx_id=tx_id,
+                    event_type="pre_deduct",
+                    model=model,
+                    stage=stage,
+                    estimated_cost_usd=estimated_cost_usd,
+                    hop_count=hop_count,
+                    loop_count=loop_count,
+                )
             )
-        )
-        self._write_snapshot_atomic(self._compute_snapshot())
-        return tx_id
+            self._write_snapshot_atomic(self._compute_snapshot())
+            return tx_id
 
     def commit_usage(
         self,
@@ -154,35 +156,39 @@ class BudgetLedger:
         model: str = "",
         stage: str = "",
     ) -> None:
-        self._append_event(
-            LedgerEvent(
-                tx_id=tx_id,
-                event_type="commit",
-                model=model,
-                stage=stage,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                actual_cost_usd=actual_cost_usd,
+        with self._lock:
+            self._append_event(
+                LedgerEvent(
+                    tx_id=tx_id,
+                    event_type="commit",
+                    model=model,
+                    stage=stage,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    actual_cost_usd=actual_cost_usd,
+                )
             )
-        )
-        self._write_snapshot_atomic(self._compute_snapshot())
+            self._write_snapshot_atomic(self._compute_snapshot())
 
     def abort_transaction(self, tx_id: str, model: str = "", stage: str = "") -> None:
-        self._append_event(
-            LedgerEvent(
-                tx_id=tx_id,
-                event_type="abort",
-                model=model,
-                stage=stage,
+        with self._lock:
+            self._append_event(
+                LedgerEvent(
+                    tx_id=tx_id,
+                    event_type="abort",
+                    model=model,
+                    stage=stage,
+                )
             )
-        )
-        self._write_snapshot_atomic(self._compute_snapshot())
+            self._write_snapshot_atomic(self._compute_snapshot())
 
     def get_breakdown(self, day: str | None = "today") -> list[dict[str, Any]]:
         """Aggregate committed API calls, tokens, and USD spend by (stage, model)."""
         target_day = self._today() if day == "today" else day
         buckets: dict[tuple[str, str], dict[str, Any]] = {}
-        for ev in self._read_events():
+        with self._lock:
+            events = self._read_events()
+        for ev in events:
             if ev.event_type != "commit":
                 continue
             if target_day is not None and ev.day != target_day:

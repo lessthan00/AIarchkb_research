@@ -1133,21 +1133,27 @@ def build_papers_tab(ctx: UIContext) -> None:
                                 )
 
                             async def _extract_one(target_pid: str = pid) -> None:
-                                ui.notify(f"正在一档抽取 {target_pid} 候选结论...", type="info")
+                                ext_m, rev_m = controller.get_extract_review_models()
+                                ui.notify(
+                                    f"正在全文抽取（{ext_m}）+ AI 二审（{rev_m}）{target_pid}...",
+                                    type="info",
+                                )
                                 try:
-                                    rep = await run.io_bound(
-                                        controller.extract_claims_for_paper, target_pid, 8
+                                    res = await run.io_bound(
+                                        controller.extract_and_audit_paper, target_pid, 8, True
                                     )
                                     ctx.emit("review", "header", "overview")
                                     msg = (
-                                        f"{target_pid} 抽取完成："
-                                        f"入审阅队列 {len(rep.queued_items)} 条"
+                                        f"{target_pid} 完成：抽取 {res['extracted']} 条 | "
+                                        f"入库 {len(res['approved'])} 条 | "
+                                        f"驳回 {len(res['rejected'])} 条 | "
+                                        f"待人工 {len(res['needs_human'])} 条"
                                     )
                                     ui.notify(msg, type="positive")
                                 except Exception as exc:
-                                    ui.notify(f"抽取失败: {exc}", type="negative")
+                                    ui.notify(f"抽取或二审失败: {exc}", type="negative")
 
-                            ui.button("一档抽取结论", on_click=_extract_one).props(
+                            ui.button("抽取+AI二审入库", on_click=_extract_one).props(
                                 "dense color=accent"
                             )
 

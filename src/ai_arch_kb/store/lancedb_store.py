@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -15,7 +14,7 @@ import lancedb
 import pyarrow as pa
 from lancedb.index import FTS
 
-from ai_arch_kb.config import create_openai_client
+from ai_arch_kb.config import atomic_write_text, create_openai_client
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.schemas import ClaimRecord, SearchHit, SearchResponse
@@ -160,9 +159,7 @@ class EmbeddingCache:
         return {str(k): [float(x) for x in v] for k, v in raw.items()}
 
     def _save(self) -> None:
-        tmp = self.cache_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data), encoding="utf-8")
-        os.replace(tmp, self.cache_path)
+        atomic_write_text(self.cache_path, json.dumps(self._data), encoding="utf-8")
 
     @staticmethod
     def make_key(paper_id: str, chunk_text: str) -> str:

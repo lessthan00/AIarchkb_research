@@ -623,3 +623,52 @@ def test_controller_explicit_switch_embedding_model_persists_env_and_clears_cach
     env_text = env_file.read_text(encoding="utf-8")
     assert "EMBEDDING_MODEL=qwen3-embedding-8b" in env_text
     assert "EMBEDDING_DIMENSIONS=4096" in env_text
+
+
+# ---------------------------------------------------------------------------
+# 2.6 Thread-Safety & Atomic Temp File Race Protection on Windows
+# ---------------------------------------------------------------------------
+
+
+def test_budget_ledger_concurrent_pre_deduct_and_commit_thread_safe(
+    temp_runtime: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ai_arch_kb.ledger import BudgetLedger
+
+    ledger = BudgetLedger(
+        ledger_dir=temp_runtime / "ledger",
+        single_call_budget_usd=0.25,
+        daily_budget_usd=100.0,
+    )
+    errors: list[Exception] = []
+
+    def _worker(i: int) -> None:
+        try:
+            for _ in range(10):
+                tx = ledger.pre_deduct(
+                    model="deepseek-v4.1-flash",
+                    stage="tier1_claim_extract",
+                    estimated_cost_usd=0.01,
+                )
+                ledger.commit_usage(
+                    tx_id=tx,
+                    input_tokens=100,
+                    output_tokens=50,
+                    actual_cost_usd=0.001,
+                    model="deepseek-v4.1-flash",
+                    stage="tier1_claim_extract",
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_worker, range(8)))
+
+    assert errors == [], f"Concurrent ledger errors: {errors[:3]}"
+    snap = ledger.get_snapshot()
+    assert snap["total_calls"] == 80
+    assert snap["daily_reserved_usd"] == 0.0
+    assert snap["total_input_tokens"] == 8000
+    assert snap["total_output_tokens"] == 4000
