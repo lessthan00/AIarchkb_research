@@ -1,4 +1,17 @@
-# Python & virtual environments (dependencies MUST live in system/external venv)
+# =============================================================================
+# Secrets & local environment overrides (NEVER commit real API keys!)
+# =============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+
+# =============================================================================
+# Python, virtual environments & tool caches
+# (Dependencies MUST live in external venv, never inside the git repo)
+# =============================================================================
 .venv/
 venv/
 env/
@@ -12,21 +25,62 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.nox/
 
-# Secrets & local env overrides
-.env
-.env.local
-
-# Runtime data & large assets (must live outside dev repo)
+# =============================================================================
+# AI Arch KB runtime state, LanceDB, locked chassis & caches
+# =============================================================================
 runtime/
+readonly_chassis/
+external_store/
 data/
+data_root/
 checkpoints/
 *.lance/
 *.sqlite
+*.sqlite3
 *.db
+embedding_cache.json
+review_queue.json
+paper_summaries.json
+paper_reviews.json
+batch_failures.json
+cost_ledger.jsonl
+*.log
+*.tmp
+*.bak
 
-# OS & editor junk
+# =============================================================================
+# Large ML / model / numerical artifacts
+# =============================================================================
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.gguf
+*.parquet
+*.arrow
+*.npy
+*.npz
+*.h5
+
+# =============================================================================
+# OS, editors & local AI tool state
+# =============================================================================
 .DS_Store
 Thumbs.db
+desktop.ini
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
+.claude/
+.cursor/
+.windsurf/
+.agent/
