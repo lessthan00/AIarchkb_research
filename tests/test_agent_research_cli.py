@@ -18,7 +18,10 @@ from ai_arch_kb.schemas import ChallengeReport, ClaimRecord
 from ai_arch_kb.store.lancedb_store import KnowledgeStore
 
 runner = CliRunner()
-SKILL_PATH = Path.home() / ".agents" / "skills" / "ai-arch-kb-research" / "SKILL.md"
+REPO_SKILL_PATH = (
+    Path(__file__).resolve().parents[1] / "skills" / "ai-arch-kb-research" / "SKILL.md"
+)
+GLOBAL_SKILL_PATH = Path.home() / ".agents" / "skills" / "ai-arch-kb-research" / "SKILL.md"
 
 
 def _seed_research_env(
@@ -319,15 +322,31 @@ def test_agent_research_cli_negative_and_security_boundaries(
     assert d_timeout["timed_out"] is True
     assert d_timeout["cpu_thread_limit"] == 4
 
+    # 11. exp-codegen --from-plan unexpected network/timeout errors must exit cleanly with code=1
+    from ai_arch_kb.desktop.controller import DesktopController
+
+    (exp_dir / "PLAN.md").write_text("# Plan\n- test step\n", encoding="utf-8")
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Path:
+        raise TimeoutError("simulated upstream timeout")
+
+    monkeypatch.setattr(DesktopController, "generate_experiment_script_from_plan", _raise_timeout)
+    r_cg_timeout = runner.invoke(
+        app,
+        ["exp-codegen", "exp_empty", "--from-plan", "--json"],
+    )
+    assert r_cg_timeout.exit_code == 1
+    assert r_cg_timeout.exception is None or isinstance(r_cg_timeout.exception, SystemExit)
+
 
 # ---------------------------------------------------------------------------
-# 3. Skill-to-CLI Drift Guard Test
+# 3. Skill-to-CLI Drift Guard Test (Portable Across Any GitHub Clone)
 # ---------------------------------------------------------------------------
 
 
 def test_global_research_skill_exists_valid_frontmatter_and_cli_commands_match() -> None:
-    assert SKILL_PATH.exists(), f"Expected global skill at {SKILL_PATH}"
-    text = SKILL_PATH.read_text(encoding="utf-8")
+    assert REPO_SKILL_PATH.exists(), f"Expected canonical skill in repo at {REPO_SKILL_PATH}"
+    text = REPO_SKILL_PATH.read_text(encoding="utf-8")
     lines = text.splitlines()
     assert len(lines) <= 100, f"SKILL.md should stay concise (<=100 lines), got {len(lines)}"
     assert text.startswith("---\n"), "SKILL.md must start with YAML frontmatter"
@@ -340,3 +359,9 @@ def test_global_research_skill_exists_valid_frontmatter_and_cli_commands_match()
     assert referenced, "SKILL.md must reference ai-arch-kb CLI commands"
     unknown = referenced - registered
     assert not unknown, f"SKILL.md references unregistered CLI commands: {sorted(unknown)}"
+
+    # If the user also installed the global skill locally, ensure it stays in sync with the repo.
+    if GLOBAL_SKILL_PATH.exists():
+        assert GLOBAL_SKILL_PATH.read_text(encoding="utf-8") == text, (
+            f"Global skill {GLOBAL_SKILL_PATH} drifted from repo copy {REPO_SKILL_PATH}"
+        )

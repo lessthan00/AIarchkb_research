@@ -882,7 +882,7 @@ def cmd_exp_codegen(
                 filename=script,
                 overwrite=overwrite,
             )
-    except (ValueError, FileNotFoundError, FileExistsError, RuntimeError) as exc:
+    except Exception as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
