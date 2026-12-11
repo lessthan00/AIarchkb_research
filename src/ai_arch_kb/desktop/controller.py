@@ -2248,6 +2248,7 @@ class DesktopController:
         claim_type: str | None = None,
         max_source_priority: int | None = None,
         max_hops: int | None = None,
+        judge: Any | None = None,
     ) -> SearchResponse:
         """Unified 3-mode retrieval with scoring metadata, multi-hop trace, and anchor excerpts."""
         clean_pid = paper_id.strip() if paper_id and paper_id.strip() else None
@@ -2259,22 +2260,24 @@ class DesktopController:
         selected_mode = mode.strip().lower()
 
         if selected_mode == "multihop":
-            ep = resolve_llm_endpoint("multihop", self.config)
-            if not ep.api_key:
-                raise RuntimeError(
-                    "MULTIHOP_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+            active_judge = judge
+            if active_judge is None:
+                ep = resolve_llm_endpoint("multihop", self.config)
+                if not ep.api_key:
+                    raise RuntimeError(
+                        "MULTIHOP_API_KEY / DEEPSEEK_API_KEY is not set in .env or environment."
+                    )
+                active_judge = DeepSeekBatchJudge(
+                    api_key=ep.api_key,
+                    base_url=ep.base_url,
+                    model=ep.model,
+                    ledger=self.ledger,
+                    reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
                 )
-            judge = DeepSeekBatchJudge(
-                api_key=ep.api_key,
-                base_url=ep.base_url,
-                model=ep.model,
-                ledger=self.ledger,
-                reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
-            )
             hops = max_hops if max_hops is not None else self.config.max_retrieval_hops
             retriever = MultiHopRetriever(
                 store=self.store,
-                judge=judge,
+                judge=active_judge,
                 max_hops=max(1, min(3, hops)),
                 top_k=limit,
             )

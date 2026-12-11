@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 from rich.console import Console
@@ -33,16 +34,14 @@ from ai_arch_kb.permissions import PermissionController
 from ai_arch_kb.retrieval.challenger import (
     DeepSeekChallengerClient,
     DirectionChallenger,
-    save_challenge_report,
 )
-from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge, MultiHopRetriever
-from ai_arch_kb.schemas import Anchor, ClaimRecord
+from ai_arch_kb.retrieval.multihop import DeepSeekBatchJudge
+from ai_arch_kb.schemas import Anchor, ClaimRecord, SearchResponse
 from ai_arch_kb.store.lancedb_store import KnowledgeStore
-from ai_arch_kb.workspace.code_search import (
-    format_code_reference_markdown,
-    search_code_snapshots,
-)
 from ai_arch_kb.workspace.manager import WorkspaceManager
+
+if TYPE_CHECKING:
+    from ai_arch_kb.desktop.controller import DesktopController
 
 app = typer.Typer(
     name="ai-arch-kb",
@@ -50,6 +49,58 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+err_console = Console(stderr=True)
+
+
+def _emit_json(payload: Any) -> None:
+    """Write pure UTF-8 JSON to stdout with no Rich wrapping or ANSI escapes."""
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _controller() -> DesktopController:
+    from ai_arch_kb.desktop.controller import DesktopController
+
+    cfg = SystemConfig.from_env()
+    return DesktopController(cfg)
+
+
+def _run_search_detailed(
+    ctrl: DesktopController,
+    *,
+    query: str,
+    mode: str,
+    limit: int,
+    paper_id: str | None,
+) -> SearchResponse:
+    clean_mode = mode.strip().lower()
+    if clean_mode not in ("bm25", "multihop", "hybrid"):
+        raise typer.BadParameter("mode must be one of: bm25, multihop, hybrid")
+    judge: Any | None = None
+    if clean_mode == "multihop":
+        ep = resolve_llm_endpoint("multihop", ctrl.config)
+        if not ep.api_key:
+            err_console.print(
+                "[red]MULTIHOP_API_KEY / DEEPSEEK_API_KEY is required for multihop mode.[/red]"
+            )
+            raise typer.Exit(code=1)
+        judge = DeepSeekBatchJudge(
+            api_key=ep.api_key,
+            base_url=ep.base_url,
+            model=ep.model,
+            ledger=ctrl.ledger,
+            reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
+        )
+    try:
+        return ctrl.search_detailed(
+            query=query,
+            mode=clean_mode,
+            limit=limit,
+            paper_id=paper_id,
+            judge=judge,
+        )
+    except RuntimeError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
 
 
 def _ctx() -> tuple[SystemConfig, PermissionController, KnowledgeStore, BudgetLedger]:
@@ -324,20 +375,35 @@ def cmd_search_code(
         str | None,
         typer.Option("--append-exp", help="Optional experiment ID to append top hit to PLAN.md"),
     ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
 ) -> None:
     """Search locked code snapshots in readonly_chassis/github_snapshots."""
-    cfg, _perm, _store, _ledger = _ctx()
+    ctrl = _controller()
     clean_mode = mode.strip().lower()
     if clean_mode not in ("keyword", "symbol", "class", "def"):
         raise typer.BadParameter("mode must be one of: keyword, symbol, class, def")
 
-    hits = search_code_snapshots(
-        snapshots_dir=cfg.github_snapshots_dir,
+    hits = ctrl.search_code_snapshots(
         query=query,
         repo_name=repo,
-        mode=clean_mode,  # type: ignore[arg-type]
+        mode=clean_mode,
         limit=limit,
     )
+
+    plan_path: Path | None = None
+    if append_exp and hits:
+        try:
+            plan_path = ctrl.append_code_reference_to_plan(append_exp, hits[0])
+        except (ValueError, FileNotFoundError) as exc:
+            err_console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from None
+
+    if as_json:
+        _emit_json({"hits": [h.model_dump(mode="json") for h in hits]})
+        return
+
     table = Table(title=f"Code Snapshot Hits ({len(hits)})")
     table.add_column("Repo")
     table.add_column("File:Line")
@@ -347,22 +413,7 @@ def cmd_search_code(
         label = f"{h.symbol_kind}:{h.symbol_name}" if h.symbol_name else h.symbol_kind
         table.add_row(h.repo_name, f"{h.rel_path}:{h.line_number}", label, h.match_line[:100])
     console.print(table)
-
-    if append_exp and hits:
-        exp_dir = cfg.workspace_root / append_exp.strip()
-        if not exp_dir.exists():
-            console.print(f"[red]Experiment workspace not found: {append_exp}[/red]")
-            raise typer.Exit(code=1)
-        plan_path = exp_dir / "PLAN.md"
-        existing = plan_path.read_text(encoding="utf-8") if plan_path.exists() else ""
-        ref_md = format_code_reference_markdown(hits[0])
-        if "## 代码对照引用" in existing:
-            updated = existing.rstrip() + "\n\n" + ref_md
-        else:
-            updated = (existing.rstrip() + "\n\n" if existing.strip() else "") + (
-                "## 代码对照引用\n\n" + ref_md
-            )
-        plan_path.write_text(updated, encoding="utf-8")
+    if plan_path is not None:
         console.print(f"[green]Appended top code reference to:[/green] {plan_path}")
 
 
@@ -523,118 +574,221 @@ def cmd_ai_audit(
 @app.command("search")
 def cmd_search(
     query: Annotated[str, typer.Argument(help="Search query")],
+    mode: Annotated[str, typer.Option("--mode", help="bm25 | multihop | hybrid")] = "bm25",
     limit: Annotated[int, typer.Option("--limit", help="Top-K results")] = 10,
     paper_id: Annotated[str | None, typer.Option("--paper-id", help="Filter by paper_id")] = None,
     multihop: Annotated[
-        bool, typer.Option("--multihop", help="Enable SAG2 multi-hop with DeepSeek")
+        bool, typer.Option("--multihop", help="Legacy alias for --mode multihop")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
     ] = False,
 ) -> None:
-    """Search the read-only LanceDB knowledge base (Stage-1 BM25 or SAG2 multi-hop)."""
-    cfg, _perm, store, ledger = _ctx()
-    if multihop:
-        ep = resolve_llm_endpoint("multihop", cfg)
-        if not ep.api_key:
-            console.print(
-                "[red]MULTIHOP_API_KEY / DEEPSEEK_API_KEY is required for --multihop mode.[/red]"
-            )
-            raise typer.Exit(code=1)
-        judge = DeepSeekBatchJudge(
-            api_key=ep.api_key,
-            base_url=ep.base_url,
-            model=ep.model,
-            ledger=ledger,
-            reasoning_effort=resolve_reasoning_effort("multihop", ep.base_url),
-        )
-        retriever = MultiHopRetriever(
-            store=store,
-            judge=judge,
-            max_hops=cfg.max_retrieval_hops,
-            top_k=limit,
-        )
-        res = retriever.retrieve(query=query, paper_id=paper_id)
-        hits = res.evidence
-        console.print(f"Multi-hop executed: {res.hops_executed} | Degraded: {res.degraded_to_hop1}")
-    else:
-        hits = store.search_bm25(query=query, limit=limit, paper_id=paper_id)
+    """Search the read-only LanceDB knowledge base (BM25, SAG2 multi-hop, or hybrid)."""
+    ctrl = _controller()
+    effective_mode = "multihop" if multihop else mode.strip().lower()
+    resp = _run_search_detailed(
+        ctrl,
+        query=query,
+        mode=effective_mode,
+        limit=limit,
+        paper_id=paper_id,
+    )
+    if as_json:
+        _emit_json(resp.model_dump(mode="json"))
+        return
 
-    table = Table(title=f"Search Results ({len(hits)})")
+    if effective_mode == "multihop":
+        console.print(
+            f"Multi-hop executed: {resp.hops_executed} | Degraded: {resp.degraded_to_hop1}"
+        )
+    table = Table(title=f"Search Results ({len(resp.hits)})")
     table.add_column("Claim ID")
     table.add_column("Paper")
     table.add_column("Anchor")
     table.add_column("Mechanism / Result")
     table.add_column("Scale Boundary")
-    for hit in hits:
+    for hit in resp.hits:
+        c = hit.claim
         table.add_row(
-            hit.claim_id,
-            hit.paper_id,
-            hit.source_anchor,
-            f"{hit.mechanism} -> {hit.result}",
-            hit.scale_boundary,
+            c.claim_id,
+            c.paper_id,
+            c.source_anchor,
+            f"{c.mechanism} -> {c.result}",
+            c.scale_boundary,
         )
+    console.print(table)
+
+
+@app.command("matrix")
+def cmd_matrix(
+    query: Annotated[str, typer.Argument(help="Search query to build evidence matrix")],
+    mode: Annotated[str, typer.Option("--mode", help="bm25 | multihop | hybrid")] = "bm25",
+    limit: Annotated[int, typer.Option("--limit", help="Top-K claims")] = 10,
+    paper_id: Annotated[str | None, typer.Option("--paper-id", help="Filter by paper_id")] = None,
+    save: Annotated[
+        bool, typer.Option("--save", help="Persist Markdown matrix to runtime/reports")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
+) -> None:
+    """Retrieve claims and export a cross-paper Markdown evidence matrix."""
+    ctrl = _controller()
+    resp = _run_search_detailed(
+        ctrl,
+        query=query,
+        mode=mode,
+        limit=limit,
+        paper_id=paper_id,
+    )
+    claims = [h.claim for h in resp.hits]
+    markdown, saved_path = ctrl.export_evidence_matrix(
+        claims=claims,
+        topic=query,
+        save_to_reports=save,
+    )
+    if as_json:
+        _emit_json(
+            {
+                "claim_count": len(claims),
+                "saved_path": str(saved_path) if saved_path is not None else None,
+                "markdown": markdown,
+                "claim_ids": [c.claim_id for c in claims],
+            }
+        )
+        return
+
+    console.print(markdown)
+    if saved_path is not None:
+        console.print(f"[green]Saved evidence matrix:[/green] {saved_path}")
+
+
+@app.command("paper-info")
+def cmd_paper_info(
+    paper_id: Annotated[str, typer.Argument(help="Archived paper_id in readonly_chassis/sources")],
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
+) -> None:
+    """Return metadata, local Markdown paths, code snapshots, and indexed claims for a paper."""
+    clean_id = paper_id.strip()
+    if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+        err_console.print(f"[red]Invalid paper_id: {paper_id}[/red]")
+        raise typer.Exit(code=1)
+
+    ctrl = _controller()
+    try:
+        card = ctrl.get_paper_card(clean_id)
+    except FileNotFoundError:
+        err_console.print(f"[red]Paper not found: {clean_id}[/red]")
+        raise typer.Exit(code=1) from None
+
+    bundle_dir = ctrl.config.sources_dir / clean_id
+    paper_md_path = bundle_dir / "paper.md"
+    paper_zh_path = bundle_dir / "paper_zh.md"
+    claims = ctrl.store.list_claims(paper_id=clean_id)
+    payload: dict[str, Any] = {
+        "paper_id": clean_id,
+        "title": card["title"],
+        "source_priority": card["source_priority"],
+        "paper_md_path": str(paper_md_path) if paper_md_path.exists() else None,
+        "paper_zh_path": str(paper_zh_path) if paper_zh_path.exists() else None,
+        "github_urls": card["github_urls"],
+        "pulled_snapshot_paths": card["pulled_snapshot_paths"],
+        "claims": [c.model_dump(mode="json") for c in claims],
+    }
+    if as_json:
+        _emit_json(payload)
+        return
+
+    table = Table(title=f"Paper Info: {clean_id}")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("Title", str(payload["title"]))
+    table.add_row("Priority", f"P{payload['source_priority']}")
+    table.add_row("paper.md", str(payload["paper_md_path"] or "-"))
+    table.add_row("paper_zh.md", str(payload["paper_zh_path"] or "-"))
+    table.add_row("GitHub URLs", ", ".join(payload["github_urls"]) or "-")
+    table.add_row("Indexed Claims", str(len(claims)))
     console.print(table)
 
 
 @app.command("challenge")
 def cmd_challenge(
     direction: Annotated[str, typer.Argument(help="Research direction or hypothesis to challenge")],
+    mode: Annotated[
+        str | None, typer.Option("--mode", help="bm25 | multihop | hybrid (overrides --multihop)")
+    ] = None,
+    claim_ids: Annotated[
+        str | None,
+        typer.Option("--claim-ids", help="Comma-separated exact claim IDs to use as evidence"),
+    ] = None,
     limit: Annotated[int, typer.Option("--limit", help="Top-K evidence claims")] = 10,
     paper_id: Annotated[str | None, typer.Option("--paper-id", help="Filter by paper_id")] = None,
     multihop: Annotated[
         bool, typer.Option("--multihop/--no-multihop", help="Use SAG2 multi-hop before challenge")
     ] = True,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
 ) -> None:
     """Retrieve evidence and run Tier-3 mandatory adversarial challenge, saving report to disk."""
-    cfg, _perm, store, ledger = _ctx()
-    if multihop:
-        mh_ep = resolve_llm_endpoint("multihop", cfg)
-        if not mh_ep.api_key:
-            console.print(
-                "[red]MULTIHOP_API_KEY / DEEPSEEK_API_KEY is required for --multihop.[/red]"
-            )
+    ctrl = _controller()
+    if claim_ids is not None and claim_ids.strip():
+        requested = [cid.strip() for cid in claim_ids.split(",") if cid.strip()]
+        by_id = {c.claim_id: c for c in ctrl.store.list_claims(paper_id=paper_id)}
+        evidence = [by_id[cid] for cid in requested if cid in by_id]
+        if not evidence:
+            err_console.print("[red]None of the requested --claim-ids were found in LanceDB.[/red]")
             raise typer.Exit(code=1)
-        judge = DeepSeekBatchJudge(
-            api_key=mh_ep.api_key,
-            base_url=mh_ep.base_url,
-            model=mh_ep.model,
-            ledger=ledger,
-            reasoning_effort=resolve_reasoning_effort("multihop", mh_ep.base_url),
-        )
-        retriever = MultiHopRetriever(
-            store=store,
-            judge=judge,
-            max_hops=cfg.max_retrieval_hops,
-            top_k=limit,
-        )
-        evidence = retriever.retrieve(query=direction, paper_id=paper_id).evidence
     else:
-        evidence = store.search_bm25(query=direction, limit=limit, paper_id=paper_id)
+        effective_mode = mode.strip().lower() if mode else ("multihop" if multihop else "bm25")
+        resp = _run_search_detailed(
+            ctrl,
+            query=direction,
+            mode=effective_mode,
+            limit=limit,
+            paper_id=paper_id,
+        )
+        evidence = [h.claim for h in resp.hits]
 
     if not evidence:
-        console.print("[yellow]No evidence retrieved; cannot run adversarial challenge.[/yellow]")
+        err_console.print(
+            "[yellow]No evidence retrieved; cannot run adversarial challenge.[/yellow]"
+        )
         raise typer.Exit(code=1)
 
-    t3_ep = resolve_llm_endpoint("tier3", cfg)
+    t3_ep = resolve_llm_endpoint("tier3", ctrl.config)
     if not t3_ep.api_key:
-        console.print("[red]TIER3_API_KEY or DEEPSEEK_API_KEY is required for challenge.[/red]")
+        err_console.print("[red]TIER3_API_KEY or DEEPSEEK_API_KEY is required for challenge.[/red]")
         raise typer.Exit(code=1)
 
     tier3_client = DeepSeekChallengerClient(
         api_key=t3_ep.api_key,
         base_url=t3_ep.base_url,
         model=t3_ep.model,
-        ledger=ledger,
+        ledger=ctrl.ledger,
         reasoning_effort=resolve_reasoning_effort("tier3", t3_ep.base_url),
     )
     challenger = DirectionChallenger(llm_callable=tier3_client)
-    report = challenger.evaluate(research_direction=direction, evidence=evidence)
-    saved = save_challenge_report(
-        report=report,
+    saved = ctrl.run_direction_challenge(
         research_direction=direction,
         evidence=evidence,
-        reports_dir=cfg.reports_dir,
+        challenger=challenger,
     )
-    console.print(f"[green]Feasibility:[/green] {report.feasibility}")
-    for arg in report.counter_arguments:
+    if as_json:
+        _emit_json(
+            {
+                "markdown_path": str(saved.markdown_path),
+                "json_path": str(saved.json_path),
+                "report": saved.report.model_dump(mode="json"),
+            }
+        )
+        return
+
+    console.print(f"[green]Feasibility:[/green] {saved.report.feasibility}")
+    for arg in saved.report.counter_arguments:
         console.print(f"  [red]Counter-argument:[/red] {arg}")
     console.print(f"[green]Saved report:[/green] {saved.markdown_path}")
 
@@ -642,32 +796,120 @@ def cmd_challenge(
 @app.command("exp-new")
 def cmd_exp_new(
     exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
+    from_challenge: Annotated[
+        Path | None,
+        typer.Option(
+            "--from-challenge",
+            help="Challenge report path (.md or .json) to seed PLAN.md",
+        ),
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
 ) -> None:
     """Create an isolated mutable experiment workspace with CPU guardrails."""
-    cfg, _perm, _store, _ledger = _ctx()
-    mgr = WorkspaceManager(
-        workspace_root=cfg.workspace_root,
-        external_store_root=cfg.external_store_root,
-        max_threads=cfg.max_cpu_threads,
-    )
-    exp_dir = mgr.create_experiment(exp_id)
-    snap = mgr.log_resource_snapshot(exp_id)
+    ctrl = _controller()
+    clean_id = exp_id.strip()
+    if not clean_id:
+        err_console.print("[red]exp_id must not be empty.[/red]")
+        raise typer.Exit(code=1)
+    try:
+        if from_challenge is not None:
+            saved_report = ctrl.load_challenge_report(from_challenge)
+            exp_dir = ctrl.create_experiment_from_challenge(
+                saved_report=saved_report,
+                exp_id=clean_id,
+            )
+            snap = None
+        else:
+            exp_dir = ctrl.create_experiment(clean_id)
+            snap = ctrl.snapshot_resources(clean_id)
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    plan_path = exp_dir / "PLAN.md"
+    if as_json:
+        _emit_json(
+            {
+                "exp_id": exp_dir.name,
+                "exp_dir": str(exp_dir),
+                "plan_path": str(plan_path),
+            }
+        )
+        return
+
     console.print(f"[green]Created experiment workspace:[/green] {exp_dir}")
-    console.print(f"Threads={snap.cpu_thread_limit} | RSS={snap.rss_mb}MB")
+    if snap is not None:
+        console.print(f"Threads={snap.cpu_thread_limit} | RSS={snap.rss_mb}MB")
+    if plan_path.exists():
+        console.print(f"[green]Seeded plan:[/green] {plan_path}")
+
+
+@app.command("exp-codegen")
+def cmd_exp_codegen(
+    exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
+    template: Annotated[
+        bool, typer.Option("--template", help="Generate standalone CPU-guarded benchmark template")
+    ] = False,
+    from_plan: Annotated[
+        bool, typer.Option("--from-plan", help="Generate script from PLAN.md via Tier-3 LLM")
+    ] = False,
+    script: Annotated[
+        str, typer.Option("--script", help="Target Python script filename inside experiment dir")
+    ] = "run.py",
+    overwrite: Annotated[
+        bool, typer.Option("--overwrite", help="Overwrite existing script file")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
+) -> None:
+    """Generate a CPU-guarded experiment script template or PLAN.md-driven script."""
+    if template and from_plan:
+        raise typer.BadParameter("Specify either --template or --from-plan, not both.")
+    ctrl = _controller()
+    try:
+        if from_plan:
+            script_path = ctrl.generate_experiment_script_from_plan(
+                exp_id=exp_id,
+                filename=script,
+                overwrite=overwrite,
+            )
+        else:
+            script_path = ctrl.generate_experiment_template(
+                exp_id=exp_id,
+                filename=script,
+                overwrite=overwrite,
+            )
+    except (ValueError, FileNotFoundError, FileExistsError, RuntimeError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        _emit_json({"exp_id": exp_id.strip(), "script_path": str(script_path)})
+        return
+    console.print(f"[green]Generated experiment script:[/green] {script_path}")
 
 
 @app.command("exp-clean")
 def cmd_exp_clean(
     exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
 ) -> None:
     """Clean temporary files and external links ONLY (never touches external_store)."""
-    cfg, _perm, _store, _ledger = _ctx()
-    mgr = WorkspaceManager(
-        workspace_root=cfg.workspace_root,
-        external_store_root=cfg.external_store_root,
-        max_threads=cfg.max_cpu_threads,
-    )
-    report = mgr.cleanup_experiment(exp_id)
+    ctrl = _controller()
+    try:
+        report = ctrl.cleanup_experiment(exp_id)
+    except (ValueError, FileNotFoundError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        _emit_json(report.model_dump(mode="json"))
+        return
     console.print(
         f"[green]Cleaned {exp_id}:[/green] removed_links={report.removed_links}, "
         f"removed_temp={report.removed_temp_paths}"
@@ -679,15 +921,22 @@ def cmd_exp_run(
     exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
     script: Annotated[str, typer.Argument(help="Relative Python script inside the experiment")],
     timeout: Annotated[float, typer.Option("--timeout", help="Timeout in seconds")] = 120.0,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
 ) -> None:
     """Run an experiment script under 4-thread CPU guardrails and record metrics.json."""
-    cfg, _perm, _store, _ledger = _ctx()
-    mgr = WorkspaceManager(
-        workspace_root=cfg.workspace_root,
-        external_store_root=cfg.external_store_root,
-        max_threads=cfg.max_cpu_threads,
-    )
-    metrics = mgr.run_experiment_script(exp_id=exp_id, script=script, timeout_sec=timeout)
+    ctrl = _controller()
+    try:
+        metrics = ctrl.run_experiment_script(exp_id=exp_id, script=script, timeout_sec=timeout)
+    except (ValueError, FileNotFoundError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        _emit_json(metrics.model_dump(mode="json"))
+        return
+
     status_color = "green" if metrics.exit_code == 0 and not metrics.timed_out else "red"
     console.print(
         f"[{status_color}]Experiment {exp_id} ({metrics.script}) finished:[/{status_color}] "
@@ -697,6 +946,37 @@ def cmd_exp_run(
     )
     if metrics.custom_metrics:
         console.print(f"Custom metrics: {json.dumps(metrics.custom_metrics, ensure_ascii=False)}")
+
+
+@app.command("exp-summarize")
+def cmd_exp_summarize(
+    exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
+    compare: Annotated[
+        bool,
+        typer.Option(
+            "--compare/--no-compare",
+            help="Include cross-experiment comparison table in summary.md",
+        ),
+    ] = True,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
+    ] = False,
+) -> None:
+    """Append latest metrics.json findings into summary.md ## Findings."""
+    ctrl = _controller()
+    try:
+        summary_path = ctrl.append_metrics_to_summary(
+            exp_id=exp_id,
+            include_comparison=compare,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        _emit_json({"exp_id": exp_id.strip(), "summary_path": str(summary_path)})
+        return
+    console.print(f"[green]Updated summary Findings:[/green] {summary_path}")
 
 
 @app.command("exp-compare")
