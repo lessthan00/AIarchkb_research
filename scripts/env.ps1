@@ -20,3 +20,8 @@ if (-not $env:NUMEXPR_NUM_THREADS) { $env:NUMEXPR_NUM_THREADS = "4" }
 New-Item -ItemType Directory -Force -Path (Split-Path $env:UV_PROJECT_ENVIRONMENT) | Out-Null
 New-Item -ItemType Directory -Force -Path $env:AI_ARCH_KB_ROOT | Out-Null
 New-Item -ItemType Directory -Force -Path $CacheRoot | Out-Null
+
+$VenvScripts = Join-Path $env:UV_PROJECT_ENVIRONMENT "Scripts"
+if ((Test-Path $VenvScripts) -and (($env:PATH -split ";") -notcontains $VenvScripts)) {
+    $env:PATH = "$VenvScripts;$env:PATH"
+}

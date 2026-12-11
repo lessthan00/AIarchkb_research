@@ -290,6 +290,35 @@ def test_agent_research_cli_negative_and_security_boundaries(
     assert d_fail["exit_code"] == 2
     assert d_fail["cpu_thread_limit"] == 4
 
+    # 8. Corrupted challenge JSON report must fail cleanly (exit_code=1)
+    bad_ch_md = temp_runtime / "corrupt_ch.md"
+    bad_ch_md.write_text("# broken", encoding="utf-8")
+    (temp_runtime / "corrupt_ch.json").write_text("{not-valid-json", encoding="utf-8")
+    r_corrupt_ch = runner.invoke(
+        app,
+        ["exp-new", "exp_corrupt_ch", "--from-challenge", str(bad_ch_md), "--json"],
+    )
+    assert r_corrupt_ch.exit_code == 1
+
+    # 9. exp-codegen --from-plan with empty PLAN.md must fail cleanly (exit_code=1)
+    (exp_dir / "PLAN.md").write_text("   \n", encoding="utf-8")
+    r_empty_plan = runner.invoke(
+        app,
+        ["exp-codegen", "exp_empty", "--from-plan", "--json"],
+    )
+    assert r_empty_plan.exit_code == 1
+
+    # 10. exp-run timeout must record timed_out=True in --json output
+    (exp_dir / "slow.py").write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+    r_timeout = runner.invoke(
+        app,
+        ["exp-run", "exp_empty", "slow.py", "--timeout", "0.3", "--json"],
+    )
+    assert r_timeout.exit_code == 0, r_timeout.output
+    d_timeout = _parse_json_stdout(r_timeout.output)
+    assert d_timeout["timed_out"] is True
+    assert d_timeout["cpu_thread_limit"] == 4
+
 
 # ---------------------------------------------------------------------------
 # 3. Skill-to-CLI Drift Guard Test
