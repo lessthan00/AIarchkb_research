@@ -55,13 +55,12 @@ Always append `--json` to research CLI commands so stdout is pure UTF-8 JSON wit
    ai-arch-kb exp-codegen <exp_id> --template --script run.py --json
    ```
    (Optional: `--from-plan` uses remote Tier-3 LLM generation from `PLAN.md`.)
-2. Execute **exclusively** through `ai-arch-kb exp-run` (enforces 4-thread CPU guardrail and records `metrics.json`):
+2. Execute **exclusively** through `ai-arch-kb exp-run` with `--auto-summarize` (enforces 4-thread CPU guardrail, records `metrics.json`, and writes `summary.md` `## Findings` immediately):
    ```powershell
-   ai-arch-kb exp-run <exp_id> run.py --timeout 120 --json
+   ai-arch-kb exp-run <exp_id> run.py --timeout 120 --auto-summarize --json
    ```
-3. Write structured results back into `summary.md` (`## Findings`) and clean temporary scratch files:
+3. Optionally refresh `summary.md` via `ai-arch-kb exp-summarize <exp_id> --json`, then clean temporary scratch files:
    ```powershell
-   ai-arch-kb exp-summarize <exp_id> --json
    ai-arch-kb exp-clean <exp_id> --json
    ```
 

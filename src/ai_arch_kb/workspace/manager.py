@@ -605,13 +605,24 @@ if __name__ == "__main__":
 
         if comparison_rows:
             base_cols = ["exp_id", "script", "exit_code", "duration_sec", "peak_rss_mb"]
-            extra_cols = [
+            ignored = set(base_cols) | {
+                "timed_out",
+                "cpu_thread_limit",
+                "final_rss_mb",
+                "timestamp",
+            }
+            all_extra = [k for k in comparison_rows[0] if k not in ignored]
+            # Prefer shared metrics (>=2 exps), then current exp metrics; cap at 6 extra cols.
+            max_extra_cols = 6
+            shared = [
                 k
-                for k in comparison_rows[0]
-                if k
-                not in set(base_cols)
-                | {"timed_out", "cpu_thread_limit", "final_rss_mb", "timestamp"}
+                for k in all_extra
+                if sum(1 for r in comparison_rows if str(r.get(k, "")).strip() != "") >= 2
             ]
+            current_only = [k for k in all_extra if k not in shared and k in metrics.custom_metrics]
+            remaining = [k for k in all_extra if k not in shared and k not in current_only]
+            extra_cols = (shared + current_only + remaining)[:max_extra_cols]
+            omitted_count = max(0, len(all_extra) - len(extra_cols))
             cols = base_cols + extra_cols
             lines.extend(["", "#### 多实验横向对比", ""])
             lines.append("| " + " | ".join(cols) + " |")
@@ -619,6 +630,11 @@ if __name__ == "__main__":
             for row in comparison_rows:
                 vals = [str(row.get(c, "")).replace("|", r"\|") for c in cols]
                 lines.append("| " + " | ".join(vals) + " |")
+            if omitted_count > 0:
+                lines.append(
+                    f"\n*注：横向对比表仅展示前 {len(extra_cols)} 项核心/公共自定义指标，"
+                    f"其余 {omitted_count} 项完整指标见上方「核心指标 (`METRIC`)」。*"
+                )
 
         return "\n".join(lines).rstrip() + "\n"
 

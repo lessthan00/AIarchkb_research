@@ -2673,6 +2673,28 @@ class DesktopController:
             "",
         ]
         (exp_dir / "PLAN.md").write_text("\n".join(plan_lines), encoding="utf-8")
+
+        summary_path = exp_dir / "summary.md"
+        existing_summary = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+        if "### 实测记录" not in existing_summary:
+            summary_lines = [
+                f"# Experiment: {resolved_id}",
+                "",
+                "## Hypothesis",
+                "",
+                saved_report.research_direction,
+                "",
+                f"- **来源质询报告**: `{saved_report.markdown_path}`",
+                f"- **引用证据 ID**: `{', '.join(rep.cited_claim_ids)}`",
+                "",
+                "## Scale Boundary (CPU-only)",
+                "",
+                rep.feasibility,
+                "",
+                "## Findings",
+                "",
+            ]
+            summary_path.write_text("\n".join(summary_lines), encoding="utf-8")
         return exp_dir
 
     def search_code_snapshots(

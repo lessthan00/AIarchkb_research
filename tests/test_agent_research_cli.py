@@ -180,6 +180,9 @@ def test_agent_research_full_4stage_closed_loop_json_contracts(
     plan_path = Path(d_exp["plan_path"])
     assert plan_path.exists()
     assert "反方质询" in plan_path.read_text(encoding="utf-8")
+    init_summary = (Path(d_exp["exp_dir"]) / "summary.md").read_text(encoding="utf-8")
+    assert "Use low-rank MLA projection for CPU decoding" in init_summary
+    assert "CPU toy microbenchmark feasible" in init_summary
 
     # Stage 3b: search-code --append-exp --json
     r_code = runner.invoke(
@@ -209,13 +212,15 @@ def test_agent_research_full_4stage_closed_loop_json_contracts(
     d_gen = _parse_json_stdout(r_gen.output)
     assert Path(d_gen["script_path"]).exists()
 
-    # Stage 4b: exp-run --json (verify 4-thread guardrail & metrics.json)
-    r_run = runner.invoke(app, ["exp-run", "exp_mla_check", "run.py", "--json"])
+    # Stage 4b: exp-run --auto-summarize --json (verify 4-thread guardrail, metrics.json & summary)
+    r_run = runner.invoke(app, ["exp-run", "exp_mla_check", "run.py", "--auto-summarize", "--json"])
     assert r_run.exit_code == 0, r_run.output
     d_run = _parse_json_stdout(r_run.output)
     assert d_run["exit_code"] == 0
     assert d_run["timed_out"] is False
     assert d_run["cpu_thread_limit"] == 4
+    assert Path(d_run["summary_path"]).exists()
+    assert "### 实测记录" in Path(d_run["summary_path"]).read_text(encoding="utf-8")
 
     # Stage 4c: exp-summarize --json
     r_sum = runner.invoke(app, ["exp-summarize", "exp_mla_check", "--json"])

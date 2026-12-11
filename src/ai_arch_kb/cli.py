@@ -371,6 +371,13 @@ def cmd_search_code(
     repo: Annotated[str | None, typer.Option("--repo", help="Filter to a single repo name")] = None,
     mode: Annotated[str, typer.Option("--mode", help="keyword | symbol | class | def")] = "keyword",
     limit: Annotated[int, typer.Option("--limit", help="Maximum hits to display")] = 20,
+    context: Annotated[
+        int | None,
+        typer.Option(
+            "--context",
+            help="Context lines around each match (default: 8 for def/class, 3 otherwise)",
+        ),
+    ] = None,
     append_exp: Annotated[
         str | None,
         typer.Option("--append-exp", help="Optional experiment ID to append top hit to PLAN.md"),
@@ -385,10 +392,14 @@ def cmd_search_code(
     if clean_mode not in ("keyword", "symbol", "class", "def"):
         raise typer.BadParameter("mode must be one of: keyword, symbol, class, def")
 
+    default_ctx = 8 if clean_mode in ("def", "class") else 3
+    resolved_ctx = max(0, context) if context is not None else default_ctx
+
     hits = ctrl.search_code_snapshots(
         query=query,
         repo_name=repo,
         mode=clean_mode,
+        context_lines=resolved_ctx,
         limit=limit,
     )
 
@@ -921,6 +932,13 @@ def cmd_exp_run(
     exp_id: Annotated[str, typer.Argument(help="Experiment workspace identifier")],
     script: Annotated[str, typer.Argument(help="Relative Python script inside the experiment")],
     timeout: Annotated[float, typer.Option("--timeout", help="Timeout in seconds")] = 120.0,
+    auto_summarize: Annotated[
+        bool,
+        typer.Option(
+            "--auto-summarize",
+            help="Automatically append metrics.json into summary.md ## Findings after run",
+        ),
+    ] = False,
     as_json: Annotated[
         bool, typer.Option("--json", help="Emit machine-readable JSON to stdout")
     ] = False,
@@ -929,12 +947,20 @@ def cmd_exp_run(
     ctrl = _controller()
     try:
         metrics = ctrl.run_experiment_script(exp_id=exp_id, script=script, timeout_sec=timeout)
+        summary_path = (
+            ctrl.append_metrics_to_summary(exp_id=exp_id, include_comparison=True)
+            if auto_summarize
+            else None
+        )
     except (ValueError, FileNotFoundError) as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
     if as_json:
-        _emit_json(metrics.model_dump(mode="json"))
+        payload = metrics.model_dump(mode="json")
+        if summary_path is not None:
+            payload["summary_path"] = str(summary_path)
+        _emit_json(payload)
         return
 
     status_color = "green" if metrics.exit_code == 0 and not metrics.timed_out else "red"
@@ -946,6 +972,8 @@ def cmd_exp_run(
     )
     if metrics.custom_metrics:
         console.print(f"Custom metrics: {json.dumps(metrics.custom_metrics, ensure_ascii=False)}")
+    if summary_path is not None:
+        console.print(f"[green]Updated summary Findings:[/green] {summary_path}")
 
 
 @app.command("exp-summarize")
