@@ -414,6 +414,16 @@ class KnowledgeStore:
         table = db.open_table(self.TABLE_NAME)
         table.create_index("search_text", config=FTS(), replace=True)
 
+    def optimize(self) -> bool:
+        """Compact small LanceDB fragments and prune old table versions (requires writable)."""
+        self.permission_controller.assert_writable("optimize")
+        db = self._connect()
+        if not self._has_table(db):
+            return False
+        table = db.open_table(self.TABLE_NAME)
+        table.optimize()
+        return True
+
     def clear_all_claims(self) -> int:
         """Delete all indexed claims from LanceDB (requires writable chassis scope)."""
         self.permission_controller.assert_writable("clear_all_claims")

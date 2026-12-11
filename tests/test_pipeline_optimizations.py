@@ -317,3 +317,41 @@ def test_update_and_approve_claim_validates_non_empty_and_commits_edited_fields(
     assert len(indexed) == 1
     assert indexed[0].mechanism == "Refined research idea: low-rank KV projection."
     assert indexed[0].result == "Refined consequence: 93.3% KV cache savings."
+
+
+def test_lancedb_optimize_requires_writable_and_cli_compacts_fragments(
+    temp_runtime: Path,
+    temp_external_store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from ai_arch_kb.cli import app
+    from ai_arch_kb.permissions import ReadOnlyChassisError
+
+    chassis = temp_runtime / "readonly_chassis"
+    chassis.mkdir(parents=True, exist_ok=True)
+    perm = PermissionController(chassis)
+    perm.lock("init")
+    store = KnowledgeStore(db_dir=chassis / "lancedb", permission_controller=perm)
+
+    with perm.writable_scope("seed multiple fragments"):
+        for idx in range(1, 5):
+            store.upsert_claims([_claim(cid=f"p{idx}-c1", pid=f"p{idx}")])
+
+    # Must reject when chassis is read-only
+    with pytest.raises(ReadOnlyChassisError):
+        store.optimize()
+
+    # Succeeds inside writable_scope and preserves all claims + BM25 search
+    with perm.writable_scope("compact fragments"):
+        assert store.optimize() is True
+    assert store.count() == 4
+    assert len(store.search_bm25("Multi-Head Latent Attention", limit=10)) == 4
+
+    # CLI `ai-arch-kb optimize` compacts safely and re-locks chassis
+    monkeypatch.setenv("AI_ARCH_KB_ROOT", str(temp_runtime))
+    monkeypatch.setenv("DATA_ROOT", str(temp_external_store / "data_root"))
+    res = CliRunner().invoke(app, ["optimize"])
+    assert res.exit_code == 0, res.output
+    assert perm.is_writable() is False

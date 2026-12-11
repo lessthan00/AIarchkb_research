@@ -1730,6 +1730,10 @@ class DesktopController:
                         for rem in futures:
                             rem.cancel()
 
+        if approved_all:
+            with contextlib.suppress(Exception):
+                self.optimize_store()
+
         if failed:
             fail_path = self.config.staging_dir / "batch_failures.json"
             now_iso = datetime.now(UTC).isoformat()
@@ -1810,6 +1814,14 @@ class DesktopController:
             return False
         fail_path.unlink(missing_ok=True)
         return True
+
+    def optimize_store(self) -> bool:
+        """Compact LanceDB fragments inside a scoped writable window and re-lock immediately."""
+        with self.permissions.writable_scope(
+            "optimize lancedb fragments",
+            target_paths=[self.config.lancedb_dir],
+        ):
+            return self.store.optimize()
 
     def reject_claim(self, claim_id: str) -> bool:
         return self.review_queue.reject(claim_id)

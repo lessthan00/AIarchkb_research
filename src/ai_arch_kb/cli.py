@@ -841,6 +841,18 @@ def cmd_ledger(
         console.print_json(json.dumps(snap))
 
 
+@app.command("optimize")
+def cmd_optimize() -> None:
+    """Compact LanceDB small fragments and prune old versions safely."""
+    cfg, perm, store, _ledger = _ctx()
+    with perm.writable_scope("cli optimize lancedb", target_paths=[cfg.lancedb_dir]):
+        compacted = store.optimize()
+    if compacted:
+        console.print(f"[green]LanceDB optimized[/green] ({store.count()} claims, chassis locked).")
+    else:
+        console.print("[yellow]No claims table found to optimize.[/yellow]")
+
+
 @app.command("desktop")
 def cmd_desktop(
     web: Annotated[
