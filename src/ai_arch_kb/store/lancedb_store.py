@@ -386,7 +386,7 @@ class KnowledgeStore:
         tables = getattr(resp, "tables", resp)
         return self.TABLE_NAME in list(tables)
 
-    def upsert_claims(self, claims: list[ClaimRecord]) -> int:
+    def upsert_claims(self, claims: list[ClaimRecord], *, rebuild_fts: bool = True) -> int:
         self.permission_controller.assert_writable("upsert_claims")
         if not claims:
             return 0
@@ -395,15 +395,24 @@ class KnowledgeStore:
 
         if self._has_table(db):
             table = db.open_table(self.TABLE_NAME)
-            for claim in claims:
-                safe_id = claim.claim_id.replace("'", "''")
-                table.delete(f"claim_id = '{safe_id}'")
+            escaped = [f"'{c.claim_id.replace(chr(39), chr(39) * 2)}'" for c in claims]
+            table.delete(f"claim_id IN ({', '.join(escaped)})")
             table.add(rows)
         else:
             table = db.create_table(self.TABLE_NAME, data=rows, schema=self._schema())
 
-        table.create_index("search_text", config=FTS(), replace=True)
+        if rebuild_fts:
+            table.create_index("search_text", config=FTS(), replace=True)
         return len(claims)
+
+    def rebuild_fts_index(self) -> None:
+        """Rebuild the LanceDB BM25 FTS index on search_text (requires writable scope)."""
+        self.permission_controller.assert_writable("rebuild_fts_index")
+        db = self._connect()
+        if not self._has_table(db):
+            return
+        table = db.open_table(self.TABLE_NAME)
+        table.create_index("search_text", config=FTS(), replace=True)
 
     def clear_all_claims(self) -> int:
         """Delete all indexed claims from LanceDB (requires writable chassis scope)."""

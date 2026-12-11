@@ -6,9 +6,16 @@ import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ai_arch_kb.config import atomic_write_text
-from ai_arch_kb.schemas import Anchor, ClaimRecord, ReviewItem, ValidationOutcome
+from ai_arch_kb.schemas import (
+    Anchor,
+    ClaimAuditDecision,
+    ClaimRecord,
+    ReviewItem,
+    ValidationOutcome,
+)
 
 _NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?(?:%|(?:[xX]|[KMBT])\b)?")
 _LATEX_FRAGMENT_RE = re.compile(r"\$([^$]+)\$")
@@ -201,6 +208,18 @@ class ClaimValidator:
                 accepted=False,
                 rejection_reason="paper.md is empty; cannot validate claim against paper.",
             )
+        if not claim.mechanism.strip():
+            return ValidationOutcome(
+                claim_id=claim.claim_id,
+                accepted=False,
+                rejection_reason="mechanism (research idea) is empty; rejected.",
+            )
+        if not claim.result.strip():
+            return ValidationOutcome(
+                claim_id=claim.claim_id,
+                accepted=False,
+                rejection_reason="result (research consequence) is empty; rejected.",
+            )
 
         claim_text = f"{claim.mechanism} {claim.result}"
         claim_numbers = set(_NUMBER_TOKEN_RE.findall(claim_text))
@@ -253,6 +272,83 @@ class ReviewQueue:
         items.append(new_item)
         self._save(items)
         return new_item
+
+    def enqueue_batch(
+        self,
+        pairs: list[tuple[ClaimRecord, ValidationOutcome]],
+    ) -> list[ReviewItem]:
+        """Atomically enqueue multiple validated claims in a single JSON read+write."""
+        if not pairs:
+            return []
+        valid_pairs = [(c, v) for c, v in pairs if v.accepted]
+        if not valid_pairs:
+            return []
+        items = self._load()
+        incoming_ids = {c.claim_id for c, _v in valid_pairs}
+        items = [i for i in items if i.claim.claim_id not in incoming_ids]
+        created = [ReviewItem(claim=c, validation=v, approved=False) for c, v in valid_pairs]
+        items.extend(created)
+        self._save(items)
+        return created
+
+    def apply_audit_decisions_batch(
+        self,
+        claim_ids: list[str],
+        decisions: dict[str, ClaimAuditDecision],
+        *,
+        auto_apply: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically apply AI audit decisions for a batch of claims in ONE JSON read+write."""
+        items = self._load()
+        by_id = {i.claim.claim_id: i for i in items}
+        approved_claims: list[ClaimRecord] = []
+        rejected_ids: list[str] = []
+        needs_human_ids: list[str] = []
+        missing_ids: list[str] = []
+        removed_ids: set[str] = set()
+        now_iso = datetime.now(UTC).isoformat()
+
+        for cid in claim_ids:
+            dec = decisions.get(cid)
+            if dec is None:
+                missing_ids.append(cid)
+                continue
+            item = by_id.get(cid)
+            if item is None:
+                missing_ids.append(cid)
+                continue
+            raw_verdict = dec.verdict.strip().lower()
+            if raw_verdict == "approve":
+                item.ai_verdict = "approve"
+            elif raw_verdict == "reject":
+                item.ai_verdict = "reject"
+            else:
+                item.ai_verdict = "needs_human"
+            item.ai_reason = dec.reason.strip()
+            if auto_apply and item.ai_verdict == "approve":
+                suggested = dec.suggested_scale_boundary.strip()
+                if suggested:
+                    item.claim.scale_boundary = suggested
+                item.approved = True
+                item.claim.approved = True
+                item.reviewer_note = f"AI 二审过审: {item.ai_reason}"
+                item.reviewed_at = now_iso
+                approved_claims.append(item.claim)
+            elif auto_apply and item.ai_verdict == "reject":
+                removed_ids.add(cid)
+                rejected_ids.append(cid)
+            elif item.ai_verdict == "needs_human":
+                needs_human_ids.append(cid)
+
+        if removed_ids:
+            items = [i for i in items if i.claim.claim_id not in removed_ids]
+        self._save(items)
+        return {
+            "approved_claims": approved_claims,
+            "rejected_ids": rejected_ids,
+            "needs_human_ids": needs_human_ids,
+            "missing_ids": missing_ids,
+        }
 
     def approve(self, claim_id: str, reviewer_note: str = "") -> ReviewItem:
         items = self._load()

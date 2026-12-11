@@ -705,8 +705,8 @@ def build_papers_tab(ctx: UIContext) -> None:
                 try:
                     ext_m, rev_m = controller.get_extract_review_models()
                     batch_progress_label.text = (
-                        f"正在启动 2 并发全文双模型流水线（{ext_m} 抽取 → {rev_m} 二审入库，"
-                        "自动跳过已入库论文，瞬时失败自动重试 1 次）..."
+                        f"正在启动 3 并发全文双模型流水线（{ext_m} 抽取 → {rev_m} 二审入库，"
+                        "剥离参考文献防截断 · 仅沉淀核心研究思路与后果 · 瞬时失败自动重试 1 次）..."
                     )
 
                     def _on_prog(
@@ -724,7 +724,7 @@ def build_papers_tab(ctx: UIContext) -> None:
                             max_claims=8,
                             auto_apply=True,
                             skip_extracted=True,
-                            max_workers=2,
+                            max_workers=3,
                             max_retries=1,
                             retry_delay_sec=2.0,
                             progress_cb=_on_prog,

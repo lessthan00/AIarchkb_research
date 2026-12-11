@@ -18,6 +18,7 @@ from ai_arch_kb.config import (
     EndpointTestResult,
     SystemConfig,
     apply_cpu_thread_guardrails,
+    atomic_write_text,
     build_provider_preset_settings,
     default_auto_approve_clean,
     fetch_remote_models,
@@ -1471,7 +1472,7 @@ class DesktopController:
         max_claims: int = 8,
         auto_apply: bool = True,
         skip_extracted: bool = True,
-        max_workers: int = 2,
+        max_workers: int = 3,
         max_retries: int = 1,
         retry_delay_sec: float = 2.0,
         extractor: ClaimExtractorProtocol | None = None,
@@ -1578,12 +1579,12 @@ class DesktopController:
                         source_priority=source_priority,
                         max_claims=max_claims,
                     )
-                    queued_items: list[ReviewItem] = []
+                    validated_pairs = [
+                        (claim, self.validator.validate_against_paper(claim, markdown))
+                        for claim in extracted_claims
+                    ]
                     with self._write_lock:
-                        for claim in extracted_claims:
-                            outcome = self.validator.validate_against_paper(claim, markdown)
-                            if outcome.accepted:
-                                queued_items.append(self.review_queue.enqueue(claim, outcome))
+                        queued_items = self.review_queue.enqueue_batch(validated_pairs)
 
                     if not queued_items:
                         res_empty: dict[str, Any] = {
@@ -1622,37 +1623,28 @@ class DesktopController:
                     else:
                         dec_map = {it.claim.claim_id: active_aud.audit(it) for it in queued_items}
 
-                    # Commit decisions + LanceDB upsert under write lock
-                    p_approved: list[str] = []
-                    p_rejected: list[str] = []
-                    p_human: list[str] = []
-                    p_failed: dict[str, str] = {}
-                    to_upsert: list[ClaimRecord] = []
+                    # Commit decisions + LanceDB upsert under write lock (1 JSON write per paper)
+                    claim_ids = [it.claim.claim_id for it in queued_items]
                     with self._write_lock:
-                        for it in queued_items:
-                            cid = it.claim.claim_id
-                            dec = dec_map.get(cid)
-                            if dec is None:
-                                p_failed[cid] = "AI 批量返回中缺少该条结论的判定"
-                                continue
-                            self.review_queue.annotate_ai_audit(cid, dec.verdict, dec.reason)
-                            if auto_apply and dec.verdict == "approve":
-                                updated = self.review_queue.approve(
-                                    cid, reviewer_note=f"AI 二审过审: {dec.reason}"
-                                )
-                                to_upsert.append(updated.claim)
-                                p_approved.append(cid)
-                            elif auto_apply and dec.verdict == "reject":
-                                self.review_queue.reject(cid)
-                                p_rejected.append(cid)
-                            elif dec.verdict == "needs_human":
-                                p_human.append(cid)
+                        applied = self.review_queue.apply_audit_decisions_batch(
+                            claim_ids=claim_ids,
+                            decisions=dec_map,
+                            auto_apply=auto_apply,
+                        )
+                        to_upsert: list[ClaimRecord] = list(applied["approved_claims"])
                         if to_upsert:
                             with self.permissions.writable_scope(
                                 f"batch ai audit approve {pid} ({len(to_upsert)} claims)",
                                 target_paths=[self.config.lancedb_dir],
                             ):
                                 self.store.upsert_claims(to_upsert)
+
+                    p_approved = [c.claim_id for c in to_upsert]
+                    p_rejected: list[str] = list(applied["rejected_ids"])
+                    p_human: list[str] = list(applied["needs_human_ids"])
+                    p_failed: dict[str, str] = {
+                        cid: "AI 批量返回中缺少该条结论的判定" for cid in applied["missing_ids"]
+                    }
 
                     res_ok: dict[str, Any] = {
                         "paper_id": pid,
@@ -1737,6 +1729,18 @@ class DesktopController:
                         cancelled = True
                         for rem in futures:
                             rem.cancel()
+
+        if failed:
+            fail_path = self.config.staging_dir / "batch_failures.json"
+            now_iso = datetime.now(UTC).isoformat()
+            payload = {
+                pid: {"error": err, "timestamp": now_iso} for pid, err in sorted(failed.items())
+            }
+            atomic_write_text(
+                fail_path,
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
 
         return {
             "total_targets": total_targets,

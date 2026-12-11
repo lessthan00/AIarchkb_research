@@ -10,11 +10,12 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from ai_arch_kb.config import create_openai_client
+from ai_arch_kb.ingest.extractor import prepare_paper_markdown_for_llm
 from ai_arch_kb.ledger import BudgetLedger
 from ai_arch_kb.schemas import ClaimAuditDecision, ReviewItem
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
-_MAX_AUDIT_PAPER_CHARS = 60_000
+_MAX_AUDIT_PAPER_CHARS = 96_000
 
 
 class _BatchAuditEntry(BaseModel):
@@ -184,20 +185,25 @@ class DeepSeekClaimAuditor(ClaimAuditorProtocol):
         ]
         system_prompt = (
             "你是 AI 架构科研知识库的独立异构二审专家（与抽取模型分属不同模型家族）。\n"
-            "请严格对照【论文真实全文 paper.md】，一次性逐条审核该论文的全部候选结论。\n"
-            "判定标准：\n"
-            "1. approve：机理、量化结果与规模边界均忠实于论文原文（含合理单位/百分比等价换算），"
-            "且具备实质技术信息量、不与同篇其它过审结论高度重复。\n"
-            "2. reject：存在编造/错引数据、论文中找不到依据、张冠李戴、明显夸大规模边界"
-            "或无信息量的空洞废话。\n"
+            "本知识库面向科研复用，核心只保留【研究思路（mechanism）→ 研究后果/收益/代价（result）"
+            "→ 成立与规模边界（scale_boundary）】，低层次琐碎细节不进库。\n"
+            "请严格对照【论文真实全文 paper.md】，一次性逐条审核该论文的全部候选结论：\n"
+            "1. approve：包含清晰的研究思路与实质研究后果，数据/公式/规模边界忠实于原文"
+            "（含合理单位/百分比等价换算），三字段均非空，且不与同篇其它过审结论高度重复。\n"
+            "2. reject：编造/错引数据、论文找不到依据、张冠李戴、空字段（mechanism/result 为空）、"
+            "仅描述琐碎超参/数据预处理/工程脚本细节、或与同篇结论同义重复凑数。\n"
             "3. needs_human：原文信息存在歧义，需要人工复核。\n"
+            "若结论可过审但 scale_boundary 不完整，请在 suggested_scale_boundary 中精炼补全。\n"
             "严格仅输出 JSON 对象：\n"
             '{"decisions": [{"claim_id": "...", "verdict": "approve"|"reject"|"needs_human", '
             '"reason": "简明中文理由（指出对应章节/数据依据）", "suggested_scale_boundary": ""}]}'
         )
+        prepared_md = prepare_paper_markdown_for_llm(
+            paper_markdown, max_chars=_MAX_AUDIT_PAPER_CHARS
+        )
         user_prompt = (
             f"=== 论文全文 ({paper_id} / paper.md) ===\n"
-            f"{paper_markdown[:_MAX_AUDIT_PAPER_CHARS]}\n\n"
+            f"{prepared_md}\n\n"
             f"=== 待审候选结论列表 ({len(items)} 条) ===\n"
             f"{json.dumps(claims_payload, ensure_ascii=False, indent=2)}\n"
         )

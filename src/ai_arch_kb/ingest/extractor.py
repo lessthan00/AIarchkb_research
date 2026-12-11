@@ -23,7 +23,31 @@ from ai_arch_kb.schemas import (
 )
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
-_MAX_MARKDOWN_CHARS = 60_000
+_MAX_MARKDOWN_CHARS = 96_000
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_REFERENCES_HEADING_RE = re.compile(
+    r"(?im)^#{1,3}\s*(?:references|bibliography|acknowledg(?:e)?ments?)\b.*$"
+)
+_EXCESS_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def prepare_paper_markdown_for_llm(
+    markdown: str,
+    max_chars: int = _MAX_MARKDOWN_CHARS,
+) -> str:
+    """Strip references/comments and preserve head+tail if still over max_chars."""
+    text = _HTML_COMMENT_RE.sub("", markdown)
+    ref_match = _REFERENCES_HEADING_RE.search(text)
+    if ref_match is not None and ref_match.start() > 50:
+        text = text[: ref_match.start()]
+    text = _EXCESS_BLANK_RE.sub("\n\n", text).strip()
+    if len(text) <= max_chars:
+        return text
+    marker = "\n\n[... middle section truncated to preserve both method and final results ...]\n\n"
+    budget = max(1000, max_chars - len(marker))
+    head_len = int(budget * 0.70)
+    tail_len = budget - head_len
+    return text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
 
 
 def _strip_json_fence(raw: str) -> str:
@@ -187,22 +211,33 @@ class DeepSeekClaimExtractor(ClaimExtractorProtocol):
             anchor_section = ""
 
         system_prompt = (
-            "You are a rigorous AI-architecture paper claim extractor. "
-            "Extract high-signal technical claims (principle, mechanism, assumption, result, "
-            "boundary) with exact numbers, formulas, and scale boundaries grounded strictly "
-            "in the full paper text. " + anchor_rule + "Return ONLY valid JSON matching:\n"
+            "You are a research-focused AI-architecture claim extractor. "
+            "Your goal is to distill ONLY the paper's core RESEARCH IDEAS and their CONSEQUENCES "
+            "— do NOT extract trivial hyperparameter tables, dataset preprocessing details, "
+            "engineering boilerplate, or background/related-work trivia (the researcher can read "
+            "the original paper for low-level details). "
+            "Prefer 3 to 6 high-signal, non-redundant claims rather than padding up to max_claims. "
+            "For EVERY claim, ALL THREE fields MUST be non-empty and concise (1-2 sentences each): "
+            "`mechanism` = the core research idea / architectural or algorithmic change and why; "
+            "`result` = the concrete consequence, empirical gain, trade-off, or failure mode "
+            "with exact key numbers/formulas grounded strictly in the paper; "
+            "`scale_boundary` = the exact model scale, context length, data/compute regime, or "
+            "assumptions under which it holds or breaks. "
+            + anchor_rule
+            + "Return ONLY valid JSON matching:\n"
             '{"claims": [{"claim_id": "paper_id-c1", "paper_id": "...", '
             '"claim_type": "principle|mechanism|assumption|result|boundary", '
             '"mechanism": "...", "result": "...", "source_anchor": "SECTION_OR_ANCHOR", '
             '"scale_boundary": "...", "source_priority": 1}]}'
         )
+        prepared_md = prepare_paper_markdown_for_llm(markdown, max_chars=_MAX_MARKDOWN_CHARS)
         user_prompt = (
             f"paper_id: {paper_id}\n"
             f"title: {title}\n"
-            f"max_claims: {max_claims}\n\n"
+            f"max_claims: {max_claims} (quality over quantity: 3-6 core ideas+consequences)\n\n"
             f"{anchor_section}"
             "PAPER MARKDOWN:\n"
-            f"{markdown[:_MAX_MARKDOWN_CHARS]}"
+            f"{prepared_md}"
         )
         return self._call_json_model(
             system_prompt=system_prompt,
@@ -243,7 +278,7 @@ class DeepSeekClaimExtractor(ClaimExtractorProtocol):
             "REJECTED CLAIMS TO FIX:\n"
             f"{json.dumps(rejected_payload, ensure_ascii=False, indent=2)}\n\n"
             "PAPER MARKDOWN EXCERPT:\n"
-            f"{markdown[:_MAX_MARKDOWN_CHARS]}"
+            f"{prepare_paper_markdown_for_llm(markdown, max_chars=_MAX_MARKDOWN_CHARS)}"
         )
         return self._call_json_model(
             system_prompt=system_prompt,
