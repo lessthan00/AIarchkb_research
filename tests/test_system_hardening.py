@@ -355,17 +355,18 @@ def test_batch_extract_and_audit_stops_on_budget_and_cancel(
 
 
 def test_cli_extract_claims_uses_role_endpoint_reasoning_effort_and_full_paper_mode(
+    temp_runtime: Path,
+    temp_external_store: Path,
     tmp_path: Path,
     sample_html: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = tmp_path / "runtime"
-    ext_store = tmp_path / "external_store"
     html_file = tmp_path / "paper.html"
     html_file.write_text(sample_html, encoding="utf-8")
 
-    monkeypatch.setenv("AI_ARCH_KB_ROOT", str(runtime))
-    monkeypatch.setenv("DATA_ROOT", str(ext_store / "data_root"))
+    monkeypatch.setattr("ai_arch_kb.config.load_dotenv_file", lambda *_a, **_kw: False)
+    monkeypatch.setenv("AI_ARCH_KB_ROOT", str(temp_runtime))
+    monkeypatch.setenv("DATA_ROOT", str(temp_external_store / "data_root"))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("EXTRACT_API_KEY", "extract-role-key")
     monkeypatch.setenv("EXTRACT_BASE_URL", "https://opencode.ai/zen/go/v1")
@@ -404,19 +405,32 @@ def test_cli_extract_claims_uses_role_endpoint_reasoning_effort_and_full_paper_m
     assert captured_init["reasoning_effort"] == "low"
     assert captured_extract["anchors"] == []  # full_paper_mode=True by default
 
+    # Negative/edge case: --anchors-only passes parsed anchors instead of empty list
+    captured_extract.clear()
+    res_anc = runner.invoke(app, ["extract-claims", "2502.00001", "--anchors-only"])
+    assert res_anc.exit_code == 0, res_anc.output
+    assert len(captured_extract["anchors"]) > 0
+
+    # Negative case: missing API key fails with exit code 1
+    monkeypatch.delenv("EXTRACT_API_KEY", raising=False)
+    res_no_key = runner.invoke(app, ["extract-claims", "2502.00001"])
+    assert res_no_key.exit_code == 1
+    assert "EXTRACT_API_KEY" in res_no_key.output
+
 
 def test_cli_search_multihop_and_challenge_use_role_endpoints_and_reasoning_effort(
+    temp_runtime: Path,
+    temp_external_store: Path,
     tmp_path: Path,
     sample_html: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = tmp_path / "runtime"
-    ext_store = tmp_path / "external_store"
     html_file = tmp_path / "paper.html"
     html_file.write_text(sample_html, encoding="utf-8")
 
-    monkeypatch.setenv("AI_ARCH_KB_ROOT", str(runtime))
-    monkeypatch.setenv("DATA_ROOT", str(ext_store / "data_root"))
+    monkeypatch.setattr("ai_arch_kb.config.load_dotenv_file", lambda *_a, **_kw: False)
+    monkeypatch.setenv("AI_ARCH_KB_ROOT", str(temp_runtime))
+    monkeypatch.setenv("DATA_ROOT", str(temp_external_store / "data_root"))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("MULTIHOP_API_KEY", "mh-role-key")
     monkeypatch.setenv("MULTIHOP_BASE_URL", "https://opencode.ai/zen/go/v1")
@@ -436,7 +450,7 @@ def test_cli_search_multihop_and_challenge_use_role_endpoints_and_reasoning_effo
     )
 
     # Seed one claim directly into LanceDB
-    cfg = SystemConfig(runtime_root=runtime, external_store_root=ext_store)
+    cfg = SystemConfig(runtime_root=temp_runtime, external_store_root=temp_external_store)
     perm = PermissionController(cfg.readonly_chassis)
     store = KnowledgeStore(db_dir=cfg.lancedb_dir, permission_controller=perm)
     with perm.writable_scope("seed"):
@@ -604,7 +618,11 @@ def test_controller_explicit_switch_embedding_model_persists_env_and_clears_cach
     temp_runtime: Path,
     temp_external_store: Path,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("ai_arch_kb.config.load_dotenv_file", lambda *_a, **_kw: False)
+    monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "1536")
     cfg = SystemConfig(runtime_root=temp_runtime, external_store_root=temp_external_store)
     ctrl = DesktopController(cfg)
     ctrl.initialize_system()
@@ -672,3 +690,144 @@ def test_budget_ledger_concurrent_pre_deduct_and_commit_thread_safe(
     assert snap["daily_reserved_usd"] == 0.0
     assert snap["total_input_tokens"] == 8000
     assert snap["total_output_tokens"] == 4000
+
+
+def test_embed_batch_aborts_ledger_on_error_and_cache_dedups_and_refreshes_stale_dim(
+    temp_runtime: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from ai_arch_kb.ledger import BudgetLedger
+
+    # 1. Error path: embed_batch must abort ledger transaction so daily_reserved_usd returns to 0
+    class _FailingEmbeddingsAPI:
+        def create(self, *, model: str, input: Any) -> Any:
+            raise RuntimeError("503 Service Unavailable")
+
+    ledger = BudgetLedger(ledger_dir=temp_runtime / "ledger")
+    emb = OpenAIEmbeddingClient(
+        api_key="test-key",
+        model="qwen3-embedding-8b",
+        ledger=ledger,
+        client=SimpleNamespace(embeddings=_FailingEmbeddingsAPI()),
+    )
+    with pytest.raises(RuntimeError, match="503 Service Unavailable"):
+        emb.embed_batch(["hello", "world"], batch_size=2)
+    snap = ledger.get_snapshot()
+    assert snap["daily_reserved_usd"] == 0.0
+    assert snap["total_calls"] == 0
+
+    # 2. EmbeddingCache.get_or_compute_batch deduplicates missing items & refreshes stale dim
+    cache = EmbeddingCache(temp_runtime / "external_store" / "batch_cache.json")
+    cache.get_or_compute("p1", "stale-text", lambda _t: [1.0, 0.0])  # 2-dim stale vector
+    seen_batch: list[str] = []
+
+    def _batch_fn(texts: list[str]) -> list[list[float]]:
+        seen_batch.extend(texts)
+        return [[0.25, 0.25, 0.25, 0.25] for _ in texts]
+
+    vecs, hits, misses = cache.get_or_compute_batch(
+        items=[("p1", "stale-text"), ("p2", "dup-text"), ("p2", "dup-text")],
+        embed_batch_fn=_batch_fn,
+        expected_dim=4,
+    )
+    assert hits == 0
+    assert misses == 3
+    assert seen_batch == ["stale-text", "dup-text"]  # duplicate sent only once
+    assert all(len(v) == 4 for v in vecs)
+
+
+def test_batch_extract_and_audit_isolates_permanent_failures_and_mixed_verdicts(
+    temp_runtime: Path,
+    temp_external_store: Path,
+    sample_html: str,
+) -> None:
+    cfg = SystemConfig(runtime_root=temp_runtime, external_store_root=temp_external_store)
+    ctrl = DesktopController(cfg)
+    ctrl.initialize_system()
+    for pid in ("2502.00010", "2502.00011"):
+        save_source_bundle(
+            sources_dir=cfg.sources_dir,
+            permission_controller=ctrl.permissions,
+            paper_id=pid,
+            html=sample_html,
+        )
+
+    class _MixedExtractor(ClaimExtractorProtocol):
+        def extract_claims(
+            self,
+            paper_id: str,
+            title: str,
+            markdown: str,
+            anchors: list[Anchor],
+            source_priority: int = 1,
+            max_claims: int = 8,
+        ) -> list[ClaimRecord]:
+            if paper_id == "2502.00010":
+                raise RuntimeError("Permanent upstream 500")
+            return [_make_claim(paper_id, 1), _make_claim(paper_id, 2), _make_claim(paper_id, 3)]
+
+        def retry_rejected_claims(self, **_kwargs: Any) -> list[ClaimRecord]:
+            return []
+
+    class _MixedAuditor(ClaimAuditorProtocol):
+        def audit(self, item: ReviewItem, paper_markdown: str = "") -> ClaimAuditDecision:
+            return ClaimAuditDecision(verdict="approve", reason="ok")
+
+        def audit_paper_batch(
+            self, items: list[ReviewItem], paper_markdown: str
+        ) -> dict[str, ClaimAuditDecision]:
+            return {
+                "2502.00011-c1": ClaimAuditDecision(verdict="approve", reason="verified"),
+                "2502.00011-c2": ClaimAuditDecision(verdict="reject", reason="hallucinated"),
+                "2502.00011-c3": ClaimAuditDecision(verdict="needs_human", reason="ambiguous"),
+            }
+
+    res = ctrl.batch_extract_and_audit_papers(
+        max_workers=2,
+        max_retries=1,
+        retry_delay_sec=0.0,
+        extractor=_MixedExtractor(),
+        auditor=_MixedAuditor(),
+    )
+    assert res["processed"] == 1
+    assert "2502.00010" in res["failed"]
+    assert res["approved"] == ["2502.00011-c1"]
+    assert res["rejected"] == ["2502.00011-c2"]
+    assert res["needs_human"] == ["2502.00011-c3"]
+    assert ctrl.store.count() == 1
+
+
+def test_atomic_write_text_retries_windows_permission_error_and_cleans_orphan_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    from ai_arch_kb.config import atomic_write_text
+
+    target = tmp_path / "state.json"
+    real_replace = _os.replace
+    calls = 0
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise PermissionError("simulated Windows lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("ai_arch_kb.config.os.replace", _flaky_replace)
+    atomic_write_text(target, '{"ok": true}')
+    assert calls == 3
+    assert target.read_text(encoding="utf-8") == '{"ok": true}'
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Permanent failure must clean up its .tmp file
+    def _always_fail(_src: Any, _dst: Any) -> None:
+        raise PermissionError("permanent lock")
+
+    monkeypatch.setattr("ai_arch_kb.config.os.replace", _always_fail)
+    with pytest.raises(PermissionError, match="permanent lock"):
+        atomic_write_text(target, '{"ok": false}')
+    assert list(tmp_path.glob("*.tmp")) == []
