@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from collections.abc import Callable
 from typing import Any
 
@@ -147,14 +148,32 @@ def build_desktop_ui(controller: DesktopController) -> None:
         switch_tab("overview")
 
 
+def _find_available_port(
+    preferred_port: int, host: str = "127.0.0.1", max_tries: int = 50
+) -> int:
+    """Return preferred_port if free on host, otherwise the next available port."""
+    for candidate in range(preferred_port, preferred_port + max_tries):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, candidate))
+                return candidate
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
 def launch_desktop(native: bool = True, port: int = 8765) -> None:
     """Launch the NiceGUI desktop application (Windows WebView2 native window by default)."""
+    resolved_port = _find_available_port(port)
     controller = DesktopController()
     build_desktop_ui(controller)
     ui.run(
         title="AI Arch KB — 个人科研知识库与实验系统",
         native=native,
         window_size=(1360, 860),
-        port=port,
+        host="127.0.0.1",
+        port=resolved_port,
         reload=False,
     )
